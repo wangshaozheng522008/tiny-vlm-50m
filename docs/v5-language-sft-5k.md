@@ -1,6 +1,27 @@
 # V5 中文问答 SFT 诊断
 
-## 当前结果
+## PR #22 修复与正式实验进度
+
+修复沿用 PR #22 分支上的 `79cbff2`、`18c9ca4` 和 `09c2ac0`。基础 FP32、模型结构、Tokenizer、预训练资产和现有 INT4 算法沿用原配置。
+
+| 阶段 | 当前证据 |
+| --- | --- |
+| 32 条候选预诊断 | 沿用既有 160 步结果。Assistant Loss 6.752604 → 0.000862。逐字复现和正常结束均为 32/32。 |
+| 正式候选生成 | 本机 Qwen3-4B 完成 98 个主题清单，继续从磁盘断点生成。外部生成 API 开销为 0。 |
+| 数据准入 | 用实际本机 CUDA 推理记录重放一个完成单元，逐条核对 5 条候选的原始消息和模型路径。 |
+| 当前 SFT 专项 | CPU 30 项通过、2 项 CUDA 恢复用例跳过。最终 CUDA 专项 33 项通过，其中覆盖主状态、备份状态与恢复后 INT4 张量来源。 |
+| 当前 CPU Smoke Test | 通过。覆盖语料、Tokenizer 训练、小模型预训练/SFT、INT4 导出与重载。 |
+| 正式语料及独立审核、300 条泛化集 | PENDING。生成仍在进行，独立审核通过率及最终淘汰比例待测。 |
+| 冻结集 32 条正式诊断、5k GPU SFT | PENDING。待冻结与审核通过后执行。训练时间、输入及 Assistant 监督 Token、显存待测。 |
+| 正式评测、最佳 INT4、97 题干扰项复核 | PENDING。待完成正式训练和 Validation 选模。 |
+
+截至 2026-12-08 17:46 CST，本轮已写入 221 条候选结果，221 条通过结构筛查。已记录 319 次本地推理响应，含主题规划和重试，共 89,772 个输入 Token、66,901 个输出 Token。
+
+本机流水线由 `minillm-pr22-campaign.service` 持续运行。实测批次进度、推理用量和故障信息分别保存在本地 `artifacts/v5-language-sft-5k-v1/campaign-v1/generation/*progress.json`、原始 `*.attempt-*.json` 和 `supervisor.log`。专项日志和 CPU Smoke Test 见 `reports/v5-language-sft-5k-v1/pr22-fixes/`。此前的预诊断证据仍位于 `candidate-probe32/`。
+
+截至当前，候选预诊断只显示模型能记住 32 条已见问答。它在另行查看的 33 个未见回答回合中切题 0 次，命中已见训练答案片段 29 次。基础自然对答、三类泛化、世界知识变化及灾难性遗忘均等待正式测量。扩大预训练与继续 SFT 的决策应结合同一批未见问题的模型审核、97 题自由回答和候选排名以及原始 V5 Val Loss。
+
+## 既有预实验结果
 
 实验基于 PR #21 合并提交 `a95c7cbc86e247361586cb8c23d67c3f8e59a24a`。已核对 `runs/v5-language-pilot-20m-repeat-v1/model.pt` 的 SHA256 `b5df228811485fe3cefa6fe1e910e70c7d836861f03479d4c7fad921ff656859`。模型有 86,528,640 个参数、147 个 FP32 权重张量，词表为 24,576。配置和 Tokenizer 文件哈希及 Tokenizer 指纹均已核对。未改动历史资产、预训练语料、架构或 Tokenizer。
 
@@ -36,7 +57,7 @@
   /path/to/batch.jsonl /path/to/receipt.json \
   artifacts/v5-language-sft-5k-v1/offline-batches/living-001 --split train --batch living-001
 .venv/bin/python scripts/generate_v5_sft_data.py collect-offline \
-  artifacts/v5-language-sft-5k-v1/candidates artifacts/v5-language-sft-5k-v1/offline-batches/*
+  artifacts/v5-language-sft-5k-v1/candidates /path/to/verified-offline-batches/*
 ```
 
 两批直接生成的验证候选位于 `artifacts/v5-language-sft-5k-v1/offline-batches/direct-val-001/` 和 `direct-val-002/`。以原 Tokenizer 统计得到 7,309 个输入 Token、3,015 个 Assistant 监督 Token。该会话此前读取过历史知识题答案，两批来源都限定为 `evaluation_only`。验证批次之间及与历史集的文本近重复审查无命中，独立语义与事实审核为 `PENDING`。
@@ -80,11 +101,16 @@
 
 `scripts/run_v5_sft_campaign.sh` 串联 98 个规划批次、生成、独立模型审核、语义筛查、冻结、32 条诊断、三轮正式 SFT 和未见问题评测。每个主题先保存范围和家族清单，再独立生成最多 100 条候选。生成端只有主题与素材。独立审核用先前已核查的正反例做质量校准，未达标时暂停正式冻结。相似度检索由 BGE 完成，边界匹配交由审查模型复核，预训练历史题与训练、验证、测试隔离在该阶段检查。
 
-正式未见题评测先绑定 Validation 选模结果、全部节点权重和数据 SHA256，再读取 500 条 Test 进行 Greedy 及固定种子采样。评测保留所有原始回复，另外盲化比较 Base 和最佳 SFT 的语义回答与指令执行效果。人工评分保留 `PENDING`。实际进度写入 `artifacts/v5-language-sft-5k-v1/campaign-v1/phase` 及 `supervisor.log`；未见问题原始输出和逐题比较将在 `reports/v5-language-sft-5k-v1/unseen/` 发布。
+原始批次 Manifest 由收集流程在 `campaign-v1/original-manifests/` 归档。它分别引用实际授权记录、原始模型配置、权重和推理尝试。冻结时重放所有来源、计算原始消息 SHA256，逐条比较 ID、集合、许可范围、模型和消息。训练及评测入口会重读这些文件并重验绑定。哈希记录文件一致性。训练用途依据原授权文本或许可，以及独立记录中的上下文声明。
+
+本地流水线先筛除历史题和填空的精确或近似命中，再用 BGE 检索可能的语义重合。独立审核模型查看问题和核心事实，区分定向改写与共享常识。历史答案不进入样本生成请求。独立审核理由和实际判定保存在逐条记录及原始请求回执中。模型给出的事实理由属于模型核查证据，人工审查单列为 `PENDING`。
+
+语料冻结后，用相同本地生成流程另建泛化样本。BGE 检索最近训练题、历史题和泛化候选，再由独立模型判断事实、问法及锚点。三类各 100 条均通过后，发布独立 Manifest。正式诊断和训练都会核验该 Manifest。未见知识指 SFT Train 未见。
+
 
 ### API 批次
 
-使用已安装项目的 Python 环境，从仓库根目录运行。生成服务使用 HTTPS Chat Completions 接口。环境变量 `V5_SFT_API_URL` 是完整请求 URL，`V5_SFT_API_KEY` 是密钥。授权文件放在仓库外，字段包括 `provider`、`model`、`source`、`evidence`、`scope`、`currency`、`input_per_million`、`output_per_million`。只有核实条款或书面许可覆盖本次模型训练时才填写 `scope=training_allowed`。可用 `actual_models` 列出该证据覆盖的服务端实际模型 ID。费率应来自所选服务的计费记录，密钥只放在环境变量中。
+使用已安装项目的 Python 环境，从仓库根目录运行。生成服务使用 HTTPS Chat Completions 接口。环境变量 `V5_SFT_API_URL` 是完整请求 URL，`V5_SFT_API_KEY` 是密钥。授权文件放在仓库外，字段包括 `provider`、`model`、`source`、`evidence`、`scope`、`currency`、`input_per_million`、`output_per_million`。只有核实条款或书面许可覆盖本次模型训练时才填写 `scope=training_allowed`。可用 `actual_models` 列出该证据覆盖的服务端实际模型 ID。显式声明 `historical_answers_visible`，可用 `allowed_splits` 进一步缩小授权范围。费率应来自所选服务的计费记录，密钥只放在环境变量中。
 
 ```bash
 mkdir -p reports/v5-language-sft-5k-v1
@@ -108,12 +134,14 @@ done
 .venv/bin/python scripts/generate_v5_sft_data.py freeze \
   artifacts/v5-language-sft-5k-v1/candidates /path/to/independent-reviews.jsonl \
   artifacts/v5-language-sft-5k-v1/frozen \
-  --audit reports/v5-language-sft-5k-v1/data-audit.json
+  --audit reports/v5-language-sft-5k-v1/data-audit.json \
+  --original-manifests /path/to/original-manifests/*.json \
+  --review-evidence /path/to/reviewer-archive/*.json
 ```
 
-冻结步骤检查 8,000–10,000 条候选和最终 5,000/500/500 配额，其中 Train 五类为 1,750/1,500/1,000/500/250。另检查角色与文本格式、各集合约 10% 多轮、家族隔离、历史题及候选间归一化精确重复、字符三元组 Jaccard 达 0.7 的近重复，以及长答复开头的集中度。简繁和深层语义判断由审核记录支持。发布包含带审核来源的 JSONL、内容 ID、每个文件的 SHA256、类别、字符长度及实际 Tokenizer 长度与有效监督统计。
+冻结步骤检查至少 8,000 条候选。首轮以 8,000–10,000 条为目标，补充批次需按实际数量计入。冻结检查最终 5,000/500/500 配额，其中 Train 五类为 1,750/1,500/1,000/500/250。另检查角色与文本格式、各集合约 10% 多轮、家族隔离、历史题及候选间归一化精确重复、字符三元组 Jaccard 达 0.7 的近重复，以及长答复开头的集中度。简繁和深层语义判断由审核记录支持。发布包含带审核来源的 JSONL、内容 ID、每个文件的 SHA256、类别、字符长度及实际 Tokenizer 长度与有效监督统计。
 
-额外泛化文件由独立流程生成并审阅。每条包含 `id`、`messages`、`topic_category`、`fact_family`、`question_family`、`source`、`review`，有训练锚点时含 `anchor_id`。审核对象同样记录来源、模型或审核员、证据和各检查结果。
+额外泛化文件由独立流程生成并审阅，并通过 `freeze-generalization SOURCE --review-evidence ARCHIVE...` 冻结。审核通过行的 evidence 包含原始审查 JSON 的绝对路径 `artifact` 和实际 `reason`，审查 JSON 顶层记录 `reviewer` 或 `model`，并在 `decisions` 或 `rows` 中按样本 ID 给出 `accept`、`reason` 与 `message_sha256`。每条包含 `id`、`messages`、`topic_category`、`fact_family`、`question_family`、`source`、`review`，有训练锚点时含 `anchor_id`。审核对象同样记录来源、模型或审核员、证据和各检查结果。
 
 | 子集 | 样本设计 |
 | --- | --- |
@@ -130,21 +158,21 @@ done
 .venv/bin/python scripts/run_v5_language_sft_5k.py diagnose
 .venv/bin/python scripts/run_v5_language_sft_5k.py train
 .venv/bin/python scripts/run_v5_language_sft_5k.py train --resume state.pt
-.venv/bin/python scripts/run_v5_language_sft_5k.py evaluate --generalization /path/to/generalization.jsonl
+.venv/bin/python scripts/run_v5_language_sft_5k.py evaluate
 ```
 
 `verify-base`、`gpu-probe` 和 `baseline-knowledge` 可在数据冻结前运行。训练前会再次采集 GPU 快照并导出 20 条真实训练样本的输入 ID、标签、解码与结束标记位置。每轮答案从和推理提示完全一致的前缀之后开始监督，Chat 的 EOS 使用现有 `<|end_of_turn|>`。超长或无法与推理模板对齐的样本禁止冻结。Batch Size 为 1，按样本动态长度运行。
 
-32 条诊断用 Seed 42 从 Train 的短答案单轮样本固定抽取，预算 160 次更新，每 20 步测量训练集 Assistant Loss 并记录学习曲线。诊断采用峰值 LR 3e-4，以有限步数观察记忆能力。最终报告包含实际生成、准确复现、结束标记、角色和重复统计。若诊断显示 Loss 或复现异常，先检查 Mask、模板、优化器、Tokenizer 和生成边界。
+32 条诊断用 Seed 42 从 Train 的短答案单轮样本固定抽取，预算 160 次更新，每 20 步测量训练集 Assistant Loss 并记录学习曲线。诊断采用峰值 LR 3e-4，以有限步数观察记忆能力。报告绑定基础权重、冻结数据和固定样本的消息哈希、训练 Manifest、权重和学习曲线。训练入口从 raw token 重算 Greedy 逐字复现、回合结束及角色边界。Assistant Loss 必须 ≤0.1，复现及正常结束都须 ≥29/32，NaN/Inf、角色边界和监督 Mask 错误都须为 0。失败时保留原始指标并停止正式训练。
 
 正式训练和诊断分别从相同的 20M FP32 权重、新 AdamW 状态启动。正式配方见 `configs/pilot-v5-language-sft-5k-t1200.json`。实际 5,000 条时每 Epoch 625 次更新，3 Epoch 共 1,875 次，Warmup 56 次，最后一次更新到达最低 LR。计算以实际微批次数向上取整，尾部组按有效 Assistant Token 归一化。训练 Manifest 绑定仓库提交、运行包全部 Python 文件与入口和配置的 SHA256、冻结数据、基础权重及环境。训练日志按更新记录监督 Token、耗时、显存与 LR。结束汇总另记录独立与累计输入和监督 Token、有效优化耗时及吞吐。
 
-每 Epoch 执行完整 Validation。保存 Epoch 0/1/2/3、最佳权重和最终权重，恢复状态每 50 步更新。主状态损坏时使用 `--resume state.prev.pt`。恢复会重建固定 Sampler 并确认游标、监督 Token 和 LR，同时恢复 AdamW 及 RNG。历史 Manifest 使用原有训练与恢复协议。PR #20/#21 历史评测只兼容已知旧实现哈希，重用 INT4 时新增确定性张量验证。正式及诊断 SFT 权重带诊断用途标记。
+每 Epoch 执行完整 Validation。保存 Epoch 0/1/2/3、最佳权重和最终权重，恢复状态每 50 步更新。主状态损坏时使用 `--resume state.prev.pt`。恢复会重建固定 Sampler 并确认游标、监督 Token 和 LR，同时恢复 AdamW 及 RNG。历史 Manifest 使用原有训练与恢复协议。PR #20/#21 历史评测只兼容已知旧实现哈希，重用 INT4 时新增确定性张量验证。32 条诊断权重带 `DIAGNOSTIC_ONLY` 和 `overfit32` 标记。正式 SFT 从基础权重启动，使用新 AdamW。
 
 ## 选模与评测
 
-仅完整 Validation Loss 决定最优权重。锁定方案、数据和所有节点 SHA256 后读取 Test。历史 300 题沿用续写模板、预算、Greedy 和固定种子采样配置。Chat 另用 96 Token 预算、Greedy 和标准采样三个固定种子，逐轮使用参考历史上下文。准确复现与长片段匹配为机械指标。相关性、自然度、语义准确性、指令遵循和上下文理解，由评分人员依据原始输出审查，尚未完成的评分为 `PENDING`。
+仅完整 Validation Loss 决定最优权重，同分时取先完成的 Epoch。Base、Epoch 1/2/3、最佳 FP32 和最佳 INT4 使用统一 Validation。锁定选模结果、评测规则、数据和节点 SHA256 后，500 条 Test 仅供 Base、最佳 FP32 及对应 INT4 评测。缓存重用会复核完整绑定。历史 300 题沿用续写模板、预算、Greedy 和固定种子采样配置。Chat 另用 96 Token 预算、Greedy 和标准采样三个固定种子，每个多轮样本分别跑参考历史与模型生成历史。准确复现与长片段匹配为机械指标。相关性、自然度、语义准确性、指令遵循和上下文理解，由评分人员依据原始输出审查，尚未完成的评分为 `PENDING`。
 
-97 道历史可自动计分的世界知识题增加独立填空提示与同类候选。备选答案逐一在相同条件下计算序列概率和每 Token 平均对数概率，排名使用后者，候选项没有在提示中排列。另报告自由填空及按选项数计算的随机基线。选项与题干独立复核状态为 `PENDING`。候选排名受提示表述、词频和干扰项难度影响，仅与自由生成结合用于初步诊断。
+97 道历史可自动计分的世界知识题增加独立填空提示与同类候选。备选答案逐一在相同条件下计算序列概率和每 Token 平均对数概率，排名使用后者，候选项没有在提示中排列。另报告自由填空及按选项数计算的随机基线。在独立模型审核阶段逐题记录选项正确性、唯一性和干扰项难度，实际审核状态见 `independent-model-review/97-options-summary.json`。候选排名受提示表述、词频和干扰项难度影响，仅与自由生成结合用于初步诊断。
 
-各节点输出原始 V5 Val Loss、问答 Loss/PPL、重复率、结束率、角色混淆和训练答案匹配。最终对照 Base、Epoch 1/2/3、最佳 FP32 与最佳 INT4，写入按五类各选六题的真实问答比较。INT4 使用既有算法、Group Size 128、预算 50,000,000 字节，缓存复用前从 FP32 逐张量复核。
+各节点输出原始 V5 Val Loss、问答 Loss/PPL、重复率、结束率、角色混淆和训练答案匹配。按 ID 固定从五个 Test 类别各取六题，对照 Base、最佳 FP32 和最佳 INT4 的真实输出，包含失败例。中间 Epoch 的输出保存在统一 Validation 报告。INT4 使用既有算法、Group Size 128、预算 50,000,000 字节，缓存复用前从 FP32 逐张量复核。

@@ -8,13 +8,14 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 
-from generate_v5_sft_local import TEXT, UNITS_PER_BATCH, inference, table, until_valid
+from generate_v5_sft_local import TEXT, UNITS_PER_BATCH, WEIGHTS_SHA256, inference, table, until_valid
 from minillm.assessment_io import read_json, records, report_directory
 from minillm.corpus_utils import file_info, identity, verify_file
 from minillm.training_manifest import write_json
 from minillm.v5_sft_data import (CHECKS, CONFIG, FAMILIES, QUOTAS, ROOT, check_overlap, freeze,
-                                historical_tasks, normalized, write_rows)
+                                historical_admission_tasks, normalized, write_rows)
 from minillm.v5_sft_experiment import base_assets
+from minillm.v5_sft_provenance import reference, replay_batch, verify_candidates
 
 REVIEWER = "unsloth/Qwen3.5-4B-GGUF:Q4_K_M@e87f176479d0855a907a41277aca2f8ee7a09523"
 REVIEWER_SHA256 = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
@@ -35,46 +36,72 @@ PAIR_SYSTEM = """盲审同一中文用户提问下两个模型的回答。参考
 分别判断回答是否相关、语义正确、尊重格式条件、对信息不足处理得当。明显复读、乱答、角色错位或没有答到点都不通过。
 若两者各有得失，可判平。给出两边具体理由。输出每题的编号、A和B是否达标以及偏好。"""
 SIMILARITY_SYSTEM = """检查两条中文问题是否是同一件事的改写或询问同一具体事实。如果只共享宽泛主题，实际请求、
-事实、对象或所需条件有实质区别，就不是同一问题。逐对返回重复判断和简短的区别理由。"""
+事实、对象或所需条件有实质区别，就不是同一问题。判断时核对问法、参考答案、核心事实；共用答案本身不算重复。逐对返回判断和理由。"""
 BGE = "https://huggingface.co/BAAI/bge-small-zh-v1.5/tree/7999e1d3359715c523056ef9478215996d62a620"
 
 
 def collect(generation, previous, work):
     output = work / "collected"
+    profile_path = generation / "generation-profile.json"
+    profile = read_json(profile_path)
+    registry = work / "original-manifests"
+    manifest_paths = [registry / f"{batch['id']}.json" for batch in profile["batch_plan"]]
     if output.exists():
         receipt = read_json(output / "manifest.json")
         verify_file(output / "candidates.jsonl", receipt["candidates"])
+        verify_candidates(output / "candidates.jsonl", [reference(path) for path in manifest_paths]
+                          + receipt["supplemental_manifests"])
         return output / "candidates.jsonl"
-    profile = read_json(generation / "generation-profile.json")
+
+    registry.mkdir(exist_ok=True)
+    authorization = registry / "authorization.json"
+    write_json(authorization, {"model": profile["model"], "scope": "training_allowed",
+                               "historical_answers_visible": profile["historical_answers_visible"],
+                               "source": profile["model_source"], "evidence": {"license": profile["license"]}})
+    weights = reference(previous.parent / "local-inference" / "Qwen3-4B-Q4_K_M.gguf")
+    if weights["file"]["sha256"] != WEIGHTS_SHA256:
+        raise ValueError("unexpected local generation weights")
+    verified_weights = {identity(weights)}
     gathered, units = [], []
-    for batch in profile["batch_plan"]:
-        for unit in range(UNITS_PER_BATCH):
-            path = generation / batch["id"] / f"{unit:02}.json"
-            document = read_json(path)
-            units.append(file_info(path))
-            gathered.extend(document["rows"])
-    prior = []
-    for folder in sorted(previous.glob("*/manifest.json")):
-        manifest = read_json(folder)
-        path = folder.parent / "candidates.jsonl"
-        verify_file(path, manifest["candidates"])
-        prior.append({"batch": manifest["batch"], "manifest": file_info(folder)})
-        gathered.extend(records(path))
-    if not 8000 <= len(gathered) <= 10000 or len({r["id"] for r in gathered}) != len(gathered):
-        raise ValueError(f"expected 8000–10000 uniquely identified candidates, found {len(gathered)}")
+    for batch, manifest in zip(profile["batch_plan"], manifest_paths, strict=True):
+        originals = [reference(generation / batch["id"] / f"{unit:02}.json")
+                     for unit in range(UNITS_PER_BATCH)]
+        units.extend(originals)
+        attempts = {}
+        for original in originals:
+            source = Path(original["path"])
+            for row in read_json(source)["rows"]:
+                position = row["generation"]["position"]
+                attempts[row["id"]] = [
+                    reference(path) for path in sorted(source.parent.glob(f"{source.stem}.row-{position:02}.attempt-*.json"))]
+        write_json(manifest, {"schema_version": 2, "mode": "local", "batch": batch, "model": profile["model"],
+                              "authorization": reference(authorization), "profile": reference(profile_path),
+                              "weights": weights, "originals": originals, "attempts": attempts})
+        _, candidates = replay_batch(manifest, verified_weights=verified_weights)
+        gathered.extend(candidates)
     usage = Counter()
     unknown = 0
-    for path in sorted(generation.glob("*/*.*-*.json")):
+    for path in sorted(generation.glob("*/*.attempt-*.json")):
         raw = read_json(path)
         if not raw.get("usage"):
             unknown += 1
             continue
         usage.update({key: raw["usage"][key] for key in ("prompt_tokens", "completion_tokens")})
         usage["requests_with_usage"] += 1
+    prior = []
+    for path in sorted(previous.glob("*/manifest.json")):
+        if read_json(path)["schema_version"] == 2:
+            _, candidates = replay_batch(path)
+            if list(records(path.parent / "candidates.jsonl")) != candidates:
+                raise ValueError(f"{path}: offline import differs from its source")
+            prior.append(reference(path))
+            gathered.extend(candidates)
+    if len(gathered) < 8000 or len({r["id"] for r in gathered}) != len(gathered):
+        raise ValueError(f"expected at least 8000 uniquely identified candidates, found {len(gathered)}")
     with report_directory(output) as staged:
         write_rows(staged / "candidates.jsonl", gathered)
         write_json(staged / "manifest.json", {"generation": file_info(generation / "generation-profile.json"),
-                   "units_sha256": identity(units), "prior_batches": prior, "new_usage": dict(usage),
+                   "units_sha256": identity(units), "supplemental_manifests": prior, "new_usage": dict(usage),
                    "new_receipts_without_usage": unknown, "external_api_calls": 0,
                    "counts": dict(Counter(r["split"] for r in gathered)), "rows": len(gathered),
                    "candidates": file_info(staged / "candidates.jsonl")})
@@ -104,7 +131,8 @@ def audit_group(directory, index, group, port):
 
     verdicts = until_valid(path, path, lambda n: inference(port, REVIEW_SYSTEM, json.dumps(payload, ensure_ascii=False),
                            table(fields, len(group)), seed=42000+index*5+n, limit=750, temperature=.15), parse)
-    decisions = [] if verdicts is None else [dict(r, candidate=row["id"], accept=r["issue"] == "none")
+    decisions = [] if verdicts is None else [dict(r, candidate=row["id"], accept=r["issue"] == "none",
+                                                  message_sha256=row["message_sha256"])
                                              for r, row in zip(verdicts, group, strict=True)]
     write_json(path, {"binding": batch_id, "model": REVIEWER, "decisions": decisions})
     return decisions
@@ -168,7 +196,7 @@ def semantic_screen(rows, history, model_dir, out):
     texts = [h["prompt"] for h in history]
     texts.extend(" ".join(m["content"] for m in row["messages"] if m["role"] == "user") for row in rows)
     binding = {"source": BGE, "files": checkpoints, "input": identity(texts),
-               "historical_threshold": .91, "cross_split_threshold": .93, "same_split_threshold": .962,
+               "cross_split_threshold": .93, "same_split_threshold": .962,
                "historic_review_min": .75, "cross_split_review_min": .79}
     if out.exists():
         prior = read_json(out)
@@ -186,12 +214,9 @@ def semantic_screen(rows, history, model_dir, out):
             vectors.append(torch.nn.functional.normalize(output, dim=-1))
         embedding = torch.cat(vectors)
         candidates = embedding[len(history):]
-        historical = (candidates @ embedding[:len(history)].T).max(dim=1)
-        removed = {rows[i]["id"]: [history[j]["id"], score] for i, (score, j) in enumerate(
-            zip(historical.values.tolist(), historical.indices.tolist())) if score >= binding["historical_threshold"]}
-        borderline = [[f"historical:{history[j]['id']}", rows[i]["id"], score]
-                      for i, (score, j) in enumerate(zip(historical.values.tolist(), historical.indices.tolist()))
-                      if binding["historic_review_min"] <= score < binding["historical_threshold"]]
+        historical = candidates @ embedding[:len(history)].T
+        borderline = [[f"historical:{history[j]['id']}", rows[i]["id"], float(historical[i, j])]
+                      for i, j in (historical >= binding["historic_review_min"]).nonzero().tolist()]
         edges = []
         split_codes = torch.tensor([("train", "val", "test").index(row["split"]) for row in rows], device=device)
         for start in range(0, len(rows), 128):
@@ -210,7 +235,7 @@ def semantic_screen(rows, history, model_dir, out):
             for i, (score, j) in enumerate(zip(nearest.values.tolist(), nearest.indices.tolist()), start):
                 if rows[i]["split"] != "train" and binding["cross_split_review_min"] <= score < binding["cross_split_threshold"]:
                     borderline.append([rows[i]["id"], rows[j]["id"], score])
-    result = {"binding": binding, "historical_hits": removed, "edges": edges, "borderline": borderline}
+    result = {"binding": binding, "edges": edges, "borderline": borderline}
     write_json(out, result)
     return result
 
@@ -218,8 +243,10 @@ def semantic_screen(rows, history, model_dir, out):
 def resolve_similarity(work, rows, history, semantic, port, workers):
     directory = work / "similarity-review"
     directory.mkdir(exist_ok=True)
-    texts = {f"historical:{row['id']}": row["prompt"] for row in history}
-    texts.update({row["id"]: " / ".join(m["content"] for m in row["messages"] if m["role"] == "user")
+    texts = {f"historical:{row['id']}": row["prompt"] + (
+        " / 参考答案：" + row["reference"] if isinstance(row.get("reference"), str) else "")
+        for row in history}
+    texts.update({row["id"]: " / ".join(m["content"] for m in row["messages"])
                   for row in rows})
     pairs = semantic["borderline"]
     write_json(directory / "profile.json", {"model": REVIEWER, "system": SIMILARITY_SYSTEM,
@@ -256,7 +283,6 @@ def resolve_similarity(work, rows, history, semantic, port, workers):
 
 def pick(rows, decisions, lexical, semantic):
     forbidden = {rid for rid, result in decisions.items() if not result["accept"]}
-    forbidden.update(semantic["historical_hits"])
     edges = defaultdict(set)
     for a, b, *_ in [*lexical, *semantic["edges"], *semantic["resolved_exclusions"]]:
         if a.startswith("historical:"):
@@ -305,9 +331,7 @@ def pick(rows, decisions, lexical, semantic):
 
 
 def publish(work, raw, rows, decisions, semantic, frozen):
-    historical, _ = historical_tasks()
-    knowledge = read_json(ROOT / "configs/v5-sft-knowledge-probes.json")
-    history = [*historical, *({"id": r["id"]+"-cloze", "prompt": r["cloze"]} for r in knowledge)]
+    history = historical_admission_tasks()
     lexical = check_overlap(rows, history)
     selected, missing = pick(rows, decisions, lexical, semantic)
     audit = {"source_manifest": file_info(raw.parent / "manifest.json"),
@@ -315,6 +339,8 @@ def publish(work, raw, rows, decisions, semantic, frozen):
              "semantic_audit": file_info(work / "semantic-screen.json"),
              "semantic_pair_review": file_info(work / "semantic-review.json"),
              "human_review": "PENDING", "review_method": "distinct model judgment with archived evidence",
+             "candidate_count": len(rows), "reviewed": len(decisions),
+             "independent_pass": sum(row["accept"] for row in decisions.values()),
              "prefreeze_lexical_flags": len(lexical), "selected": len(selected), "unfilled": missing}
     write_json(work / "selection-status.json", audit)
     if any(missing.values()):
@@ -332,7 +358,7 @@ def publish(work, raw, rows, decisions, semantic, frozen):
             status = "PENDING" if review["accept"] else "FAIL"
         reviews.append({"id": rid, "message_sha256": row["message_sha256"], "status": status,
                         "origin": "independent_model", "reviewer": REVIEWER,
-                        "evidence": {"scope": evidence, "reason": review["reason"]},
+                        "evidence": {"scope": evidence, "reason": review["reason"], "artifact": review["artifact"]},
                         "checks": {check: "PASS" for check in CHECKS} if status == "PASS" else {},
                         **{k: review[k] for k in FAMILIES}})
     path = work / "review-for-freeze.jsonl"
@@ -343,7 +369,14 @@ def publish(work, raw, rows, decisions, semantic, frozen):
         write_rows(path, reviews)
     settings = read_json(CONFIG)
     tokenizer, _, _ = base_assets(settings)
-    freeze(raw, path, frozen, tokenizer, settings["max_seq_len"], inspected=audit)
+    evidence_paths = [work / name for name in ("review/profile.json", "review-calibration/result.json",
+                                               "semantic-screen.json", "semantic-review.json")]
+    evidence_paths += sorted((work / "review").glob("*.json"))
+    evidence_paths += sorted((work / "similarity-review").glob("*.json"))
+    freeze(raw, path, frozen, tokenizer, settings["max_seq_len"], inspected=audit,
+           batch_manifests=sorted((work / "original-manifests").glob("*-*.json"))
+           + [Path(ref["path"]) for ref in read_json(raw.parent / "manifest.json")["supplemental_manifests"]],
+           review_evidence=evidence_paths)
     write_json(work / "freeze-audit.json", audit)
 
 
@@ -365,6 +398,9 @@ def main():
         return
     rows = sorted(records(raw), key=lambda row: row["id"])
     if args.stage == "review":
+        historical_hits = {b for a, b in check_overlap(rows, historical_admission_tasks())
+                           if a.startswith("historical:")}
+        rows = [row for row in rows if row["id"] not in historical_hits]
         calibration = read_json(args.work / "review-calibration/result.json")
         if (calibration["status"] != "READY" or calibration["weights"] != file_info(args.reviewer)
                 or calibration["system_sha256"] != identity(REVIEW_SYSTEM)):
@@ -372,9 +408,7 @@ def main():
         independent_review(rows, args.work / "review", args.port, args.concurrency, args.reviewer)
         return
     if args.stage in ("semantic", "semantic-review"):
-        history, _ = historical_tasks()
-        knowledge = read_json(ROOT / "configs/v5-sft-knowledge-probes.json")
-        history += [{"id": r["id"]+"-cloze", "prompt": r["cloze"]} for r in knowledge]
+        history = historical_admission_tasks()
         if args.stage == "semantic":
             semantic_screen(rows, history, args.embedding, args.work / "semantic-screen.json")
         else:
@@ -383,7 +417,8 @@ def main():
         return
     reviews = {}
     for path in sorted((args.work / "review").glob("[0-9][0-9][0-9][0-9][0-9].json")):
-        reviews.update({row["candidate"]: row for row in read_json(path)["decisions"]})
+        reviews.update({row["candidate"]: {**row, "artifact": str(path.resolve())}
+                        for row in read_json(path)["decisions"]})
     settings = read_json(CONFIG)
     semantic = read_json(args.work / "semantic-screen.json")
     semantic["resolved_exclusions"] = read_json(args.work / "semantic-review.json")["unresolved_or_duplicate"]

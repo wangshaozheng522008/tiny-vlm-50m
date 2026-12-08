@@ -6,7 +6,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import re
 from threading import Event
 import time
 from urllib.error import HTTPError, URLError
@@ -16,7 +15,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from minillm.assessment_io import read_json, records, report_directory
 from minillm.corpus_utils import file_info, identity, verify_file
 from minillm.training_manifest import write_json
-from minillm.v5_sft_data import CONFIG, FAMILIES, ROOT, TRAIN, freeze, validate_messages, write_rows
+from minillm.v5_sft_data import CONFIG, ROOT, TRAIN, freeze, validate_messages, write_rows
+
+from minillm.v5_sft_provenance import allowed_splits, reference, replay_batch
 
 # Each entry identifies one batch and its split's subject scope.
 TOPICS = {
@@ -60,15 +61,17 @@ class RejectRedirects(HTTPRedirectHandler):
 def generate(work, split, phase, authorization_path, concurrency, attempts):
     auth = read_json(authorization_path)
     required = ("model", "provider", "source", "evidence", "scope", "currency",
-                "input_per_million", "output_per_million")
-    if (any(key not in auth or not auth[key] for key in required if not key.endswith("_million"))
+                "input_per_million", "output_per_million", "historical_answers_visible")
+    if (any(not auth.get(key) for key in required if key in ("model", "provider", "source", "evidence", "scope", "currency"))
             or any(key not in auth for key in required)
-            or auth.keys() - {*required, "actual_models"}
+            or auth.keys() - {*required, "actual_models", "allowed_splits"}
             or auth["scope"] != "training_allowed"):
         raise ValueError("an explicit provider/model training-use authorization receipt is required")
     models = auth.get("actual_models", [auth["model"]])
     if not isinstance(models, list) or not models or any(not isinstance(model, str) or not model for model in models):
         raise ValueError("actual_models must list the covered provider model identifiers")
+    if any(split not in allowed_splits(auth, model) for model in models):
+        raise ValueError("requested split is outside provider authorization")
     for key in ("input_per_million", "output_per_million"):
         if type(auth[key]) not in (int, float) or not 0 <= auth[key] < float("inf"):
             raise ValueError("invalid token pricing")
@@ -82,6 +85,7 @@ def generate(work, split, phase, authorization_path, concurrency, attempts):
     params = {"model": auth["model"], "temperature": 0.8, "max_tokens": 28000,
               "response_format": {"type": "json_object"}}
     binding = {"authorization": auth, "endpoint": endpoint, "request": params,
+               "authorization_record": reference(authorization_path),
                "family_prompt": FAMILY_PROMPT, "generator": file_info(Path(__file__)), "plan": identity(plan())}
     work.mkdir(parents=True, exist_ok=True)
     with (work / ".lock").open("a") as lock:
@@ -166,7 +170,7 @@ def generate(work, split, phase, authorization_path, concurrency, attempts):
                     os.fsync(audit.fileno())
                 if error is None:
                     write_json(target, {"batch": spec, "profile": identity(binding), "model": returned_model,
-                                        "api_response_id": payload.get("id"), "rows": accepted, "usage": usage})
+                                        "api_response_id": payload.get("id"), "raw_rows": rows, "rows": accepted, "usage": usage})
                     return
                 if fatal:
                     fatal_error.set()
@@ -200,14 +204,16 @@ def collect(work, output):
                 log = work / phase / f"{spec['id']}.attempts.jsonl"
                 attempts.extend({"batch": spec["id"], "phase": phase, **attempt} for attempt in records(log))
                 phases[phase] = {"file": file_info(work / phase / target.name), "attempt_log": file_info(log)}
-            batches[spec["id"]] = {"phases": phases,
-                                   "model": saved["model"], "api_response_id": saved["api_response_id"]}
-            for i, row in enumerate(saved["rows"], 1):
-                key = f"{spec['id']}-{i:03}"
-                rows.append({**row, "id": key, "message_sha256": identity(row["messages"]), "split": spec["split"],
-                             "topic_category": spec["topic_category"], "topic": spec["topic"],
-                             "generation": {"batch": spec["id"], "model": saved["model"], "profile": identity(binding)}})
-    if not 8000 <= len(rows) <= 10000:
+            batch_path = work / "original-manifests" / target.name
+            batch_path.parent.mkdir(exist_ok=True)
+            write_json(batch_path, {"schema_version": 2, "mode": "api", "batch": spec,
+                       "model": saved["model"], "authorization": binding["authorization_record"],
+                       "profile": reference(work / "generation-profile.json"),
+                       "originals": [reference(target), reference(work / "families" / target.name)]})
+            _, candidates = replay_batch(batch_path)
+            rows.extend(candidates)
+            batches[spec["id"]] = {"phases": phases, "original_manifest": reference(batch_path)}
+    if len(rows) < 8000:
         raise ValueError(f"only {len(rows)} usable candidates after structural checks")
     known = [r["usage"] for r in attempts if isinstance(r.get("usage"), dict)
              and all(type(r["usage"].get(k)) is int and r["usage"][k] >= 0 for k in ("prompt_tokens", "completion_tokens"))]
@@ -225,66 +231,33 @@ def collect(work, output):
                                                      + outputs * auth["output_per_million"]) / 1e6})
 
 
-def validate_offline_receipt(receipt, split):
-    required = ("model", "source", "evidence", "prompt", "parameters", "usage", "scope")
-    if (any(not receipt.get(key) for key in required) or receipt.get("api_calls") != 0
-            or receipt.get("scope") not in ("training_allowed", "evaluation_only")
-            or not isinstance(receipt.get("historical_answers_visible"), bool)):
-        raise ValueError("offline batches require model, source, evidence, prompt, parameters, usage and scope")
-    if split == "train" and (receipt["scope"] != "training_allowed" or receipt["historical_answers_visible"]):
-        raise ValueError("training candidates require training scope and a generator context without historical answers")
-
-
 def import_offline(source, receipt_path, output, split, batch):
     """Register model-authored JSONL from a session or offline inference."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", batch):
-        raise ValueError("batch ID must be a short lowercase identifier")
     receipt = read_json(receipt_path)
-    validate_offline_receipt(receipt, split)
-    rows = []
-    for i, row in enumerate(records(source), 1):
-        messages = row["messages"]
-        validate_messages(messages)
-        if (row.get("topic_category") not in TRAIN
-                or any(not isinstance(row.get(key), str) or not row[key].strip() for key in ("topic", *FAMILIES))):
-            raise ValueError(f"{source}: invalid category, topic or family at row {i}")
-        rows.append({**{key: row[key] for key in ("topic", "topic_category", *FAMILIES, "messages")},
-                     "id": f"{batch}-{i:03}", "split": split, "message_sha256": identity(messages),
-                     "generation": {"batch": batch, "model": receipt["model"], "profile": identity(receipt)}})
-    if not 50 <= len(rows) <= 100 or len({row["message_sha256"] for row in rows}) != len(rows):
-        raise ValueError("offline batch must have 50–100 structurally valid, distinct conversations")
     with report_directory(output) as directory:
+        manifest = directory / "manifest.json"
+        write_json(manifest, {"schema_version": 2, "mode": "offline",
+                              "batch": {"id": batch, "split": split}, "model": receipt["model"],
+                              "authorization": reference(receipt_path), "originals": [reference(source)]})
+        _, rows = replay_batch(manifest)
+        if len({row["message_sha256"] for row in rows}) != len(rows):
+            raise ValueError("offline batch conversations must be distinct")
         write_rows(directory / "candidates.jsonl", rows)
-        write_json(directory / "manifest.json", {"schema_version": 1, "batch": batch, "split": split,
-                   "status": "CANDIDATE", "independent_review": "PENDING", "rows": len(rows),
-                   "source_file": file_info(source), "receipt": receipt,
-                   "candidates": file_info(directory / "candidates.jsonl")})
 
 
 def collect_offline(batches, output):
-    manifests, rows, seen = {}, [], set()
+    manifests, rows = {}, []
     for batch in batches:
-        manifest = read_json(batch / "manifest.json")
-        key = manifest["batch"]
-        if key in manifests or manifest["status"] != "CANDIDATE" or manifest["schema_version"] != 1:
-            raise ValueError(f"duplicate or unsupported offline batch: {batch}")
-        receipt, split = manifest["receipt"], manifest["split"]
-        validate_offline_receipt(receipt, split)
-        path = batch / "candidates.jsonl"
-        verify_file(path, manifest["candidates"])
-        loaded = list(records(path))
-        if not 50 <= len(loaded) <= 100 or len(loaded) != manifest["rows"]:
-            raise ValueError(f"offline batch count differs: {batch}")
-        for row in loaded:
-            if (row["id"] in seen or row["split"] != split
-                    or row["generation"] != {"batch": key, "model": receipt["model"], "profile": identity(receipt)}
-                    or row["message_sha256"] != identity(row["messages"])):
-                raise ValueError(f"invalid offline candidate identity: {row['id']}")
-            seen.add(row["id"])
-        manifests[key] = {"manifest": file_info(batch / "manifest.json"), **manifest}
-        rows.extend(loaded)
-    if not 8000 <= len(rows) <= 10000:
-        raise ValueError(f"offline batches contain {len(rows)} candidates, expected 8000–10000")
+        path = batch / "manifest.json"
+        key, candidates = replay_batch(path)
+        if key in manifests:
+            raise ValueError(f"duplicate offline batch: {key}")
+        if list(records(batch / "candidates.jsonl")) != candidates:
+            raise ValueError(f"{batch}: imported candidates differ from original data")
+        manifests[key] = reference(path)
+        rows.extend(candidates)
+    if len(rows) < 8000:
+        raise ValueError(f"offline batches contain {len(rows)} candidates, expected at least 8000")
     with report_directory(output) as directory:
         write_rows(directory / "candidates.jsonl", rows)
         write_json(directory / "generation.json", {"mode": "offline", "batches": manifests,
@@ -318,6 +291,11 @@ def main():
     f.add_argument("reviews", type=Path)
     f.add_argument("output", type=Path)
     f.add_argument("--audit", type=Path, required=True)
+    f.add_argument("--original-manifests", type=Path, nargs="+", required=True)
+    f.add_argument("--review-evidence", type=Path, nargs="+", required=True)
+    general = sub.add_parser("freeze-generalization")
+    general.add_argument("source", type=Path)
+    general.add_argument("--review-evidence", type=Path, nargs="+", required=True)
     args = parser.parse_args()
     if args.command == "plan":
         with args.output.open("x", encoding="utf-8") as handle:
@@ -330,6 +308,16 @@ def main():
         import_offline(args.source, args.receipt, args.output, args.split, args.batch)
     elif args.command == "collect-offline":
         collect_offline(args.batches, args.output)
+    elif args.command == "freeze-generalization":
+        from minillm.v5_sft_evaluation import freeze_generalization
+        from minillm.v5_sft_experiment import base_assets
+        from minillm.v5_sft_data import frozen_manifest
+        settings = read_json(CONFIG)
+        dataset = ROOT / settings["dataset"]
+        tokenizer, _, _ = base_assets(settings)
+        frozen = frozen_manifest(dataset, tokenizer, settings["max_seq_len"])
+        freeze_generalization(args.source, dataset.with_name("generalization"), dataset, frozen,
+                              args.review_evidence)
     else:
         from minillm.v5_sft_experiment import base_assets
         settings = read_json(CONFIG)
@@ -340,7 +328,8 @@ def main():
         audit = {"generation": generation}
         with args.audit.open("x", encoding="utf-8") as handle:
             try:
-                freeze(source, args.reviews, args.output, tokenizer, settings["max_seq_len"], inspected=audit)
+                freeze(source, args.reviews, args.output, tokenizer, settings["max_seq_len"], inspected=audit,
+                       batch_manifests=args.original_manifests, review_evidence=args.review_evidence)
             finally:
                 json.dump(audit, handle, ensure_ascii=False, indent=2)
 

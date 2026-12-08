@@ -11,12 +11,14 @@ import unicodedata
 from .assessment_io import read_json, records, report_directory
 from .corpus_utils import file_info, identity, verify_file
 from .data import SFTDataset
-from .tokenizer import ASSISTANT_ID, END_OF_TURN_ID
+from .tokenizer import ASSISTANT_ID, END_OF_TURN_ID, SYSTEM_ID, USER_ID
 from .training_manifest import write_json
 from .v4_language_pilot import BENCHMARK
+from .v5_sft_provenance import reference, verified_path, verify_candidates
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "configs/pilot-v5-language-sft-5k-t1200.json"
+KNOWLEDGE = ROOT / "configs/v5-sft-knowledge-probes.json"
 TRAIN = dict(zip(("日常生活对话", "基础世界知识", "常识及概念解释", "简单指令理解", "不确定问题回答"),
                  (1750, 1500, 1000, 500, 250)))
 HELDOUT = dict(zip(TRAIN, (175, 150, 100, 50, 25)))
@@ -67,15 +69,22 @@ class StrictChatDataset(SFTDataset):
             raise ValueError(f"{path}: strict SFT forbids truncation and dropped records")
         for item, chat in zip(self.items, chats):
             ids, labels = item["input_ids"], item["labels"]
+            values = ids.tolist()
+            expected = [tokenizer.ignore_index] * len(values)
             for turn in range(1, len(chat), 2):
                 prefix = tokenizer.apply_chat_template(chat[:turn], add_generation_prompt=True)
                 if not prefix or ids[:len(prefix)].tolist() != prefix:
                     raise ValueError(f"{path}: inference prefix differs from training tokenization")
                 role = max(i for i, token in enumerate(prefix) if token == ASSISTANT_ID)
-                end = ids.tolist().index(END_OF_TURN_ID, len(prefix))
+                end = values.index(END_OF_TURN_ID, len(prefix))
                 if end <= len(prefix):
                     raise ValueError(f"{path}: empty tokenized assistant answer")
                 labels[role:len(prefix)] = tokenizer.ignore_index
+                if set(values[len(prefix):end]) & {ASSISTANT_ID, END_OF_TURN_ID, USER_ID, SYSTEM_ID}:
+                    raise ValueError(f"{path}: role marker in supervised assistant answer")
+                expected[len(prefix):end + 1] = values[len(prefix):end + 1]
+            if labels.tolist() != expected:
+                raise ValueError(f"{path}: incorrect assistant supervision mask")
         self.stats["supervised_tokens"] = sum(int((x["labels"][1:] != tokenizer.ignore_index).sum()) for x in self.items)
 
 
@@ -88,10 +97,21 @@ def historical_tasks():
     return tasks, world
 
 
+def historical_admission_tasks():
+    """History is consumed by screening, separately from the generation context."""
+    tasks, world = historical_tasks()
+    from .v5_sft_evaluation import knowledge_specs
+    probes = list(knowledge_specs(world))
+    return [*tasks, *({"id": p["id"] + "-cloze", "prompt": p["cloze"], "reference": p["answer"]}
+                      for p, _ in probes)]
+
+
 def check_overlap(rows, historical):
     """Exhaustive exact/Jaccard checks of normalized question text via an inverted index."""
     grams_by_key, postings, normalized_keys, flags = {}, defaultdict(set), {}, []
     questions = [(f"historical:{row['id']}", row["prompt"]) for row in historical]
+    questions.extend((f"historical:{row['id']}:completed", row["prompt"] + row["reference"])
+                     for row in historical if row["id"].endswith("-cloze") and row.get("reference"))
     questions.extend((row["id"], m["content"]) for row in rows for m in row["messages"] if m["role"] == "user")
     for i, (key, text) in enumerate(questions):
         clean = normalized(text)
@@ -128,12 +148,68 @@ def metrics(dataset):
             "multiturn": sum(len(row["messages"]) > 2 for row in dataset.raw)}
 
 
-def freeze(source, reviews, output, tokenizer, max_seq_len, *, inspected):
-    candidate_rows = list(records(source))
+def valid_review(row, review):
+    return (review.get("message_sha256") == row["message_sha256"] == identity(row["messages"])
+            and bool(str(review.get("reviewer") or "").strip())
+            and bool(str(review.get("evidence") or "").strip())
+            and review.get("origin") in ("human", "independent_model")
+            and review["reviewer"] != row["generation"]["model"]
+            and all(review.get("checks", {}).get(check) == "PASS" for check in CHECKS))
+
+
+def verify_review_evidence(reviews, refs):
+    """Require every accepted review to link to its archived per-item decision."""
+    archived = {ref["path"]: verified_path(ref) for ref in refs}
+    if not archived:
+        raise ValueError("archived independent review evidence is required")
+    decisions, reviewers = {}, {}
+    for review in reviews:
+        if review.get("status", "PASS") != "PASS":
+            continue
+        evidence = review.get("evidence")
+        if not isinstance(evidence, dict) or evidence.get("artifact") not in archived:
+            raise ValueError(f"{review['id']}: missing linked reviewer artifact")
+        key = evidence["artifact"]
+        if key not in decisions:
+            document = read_json(archived[key])
+            reviewers[key] = document.get("reviewer", document.get("model"))
+            decisions[key] = {item.get("candidate", item.get("id")): item
+                              for item in document.get("decisions", document.get("rows", []))}
+        decision = decisions[key].get(review["id"])
+        if (reviewers[key] != review.get("reviewer") or not decision or decision.get("accept") is not True
+                or not review.get("message_sha256") or decision.get("message_sha256") != review["message_sha256"]
+                or decision.get("reason") != evidence.get("reason") or not evidence.get("reason")):
+            raise ValueError(f"{review['id']}: independent review decision absent or differs")
+
+
+def freeze(source, reviews, output, tokenizer, max_seq_len, *, inspected, batch_manifests, review_evidence):
+    batch_refs = [reference(path) for path in sorted(batch_manifests)]
+    source_ref = reference(source)
+    candidate_rows = verify_candidates(source, batch_refs)
+    review_refs = [reference(path) for path in sorted(review_evidence)]
     by_id = {row["id"]: row for row in candidate_rows}
-    if not 8000 <= len(by_id) <= 10000 or len(by_id) != len(candidate_rows):
-        raise ValueError("expected 8000–10000 uniquely identified generated candidates")
+    if len(by_id) < 8000 or len(by_id) != len(candidate_rows):
+        raise ValueError("expected at least 8000 uniquely identified generated candidates")
     review_rows = list(records(reviews))
+    verify_review_evidence(review_rows, review_refs)
+    selected = reviewed_splits(by_id, review_rows, inspected)
+    with report_directory(output) as directory:
+        stats = {}
+        for split in QUOTAS:
+            path = directory / f"{split}.jsonl"
+            write_rows(path, selected[split])
+            stats[split] = {**metrics(StrictChatDataset(path, tokenizer, max_seq_len)), "categories": QUOTAS[split]}
+        write_rows(directory / "reviews.jsonl", review_rows)
+        document = {"files": {p.name: file_info(p) for p in directory.iterdir()},
+                    "candidates": source_ref, "original_batches": batch_refs, "review_evidence": review_refs,
+                    "historical_benchmark": file_info(ROOT / BENCHMARK), "knowledge_probes": file_info(KNOWLEDGE),
+                    "tokenizer": tokenizer.fingerprint, "max_seq_len": max_seq_len,
+                    "statistics": stats, "audit": inspected}
+        write_json(directory / "manifest.json", {"schema_version": 2, "status": "FROZEN",
+                                                "content_id": identity(document), "identity": document})
+
+
+def reviewed_splits(by_id, review_rows, inspected):
     if len({row["id"] for row in review_rows}) != len(review_rows):
         raise ValueError("duplicate independent review")
     selected = defaultdict(list)
@@ -144,12 +220,7 @@ def freeze(source, reviews, output, tokenizer, max_seq_len, *, inspected):
             raise ValueError("invalid review status")
         if review["status"] != "PASS":
             continue
-        if (review.get("message_sha256") != identity(row["messages"])
-                or row.get("message_sha256") != review["message_sha256"]
-                or not str(review.get("reviewer") or "").strip() or not str(review.get("evidence") or "").strip()
-                or review.get("origin") not in ("human", "independent_model")
-                or review["reviewer"] == row["generation"]["model"]
-                or any(review["checks"].get(check) != "PASS" for check in CHECKS)):
+        if not valid_review(row, review):
             raise ValueError(f"{row['id']}: independent review evidence incomplete")
         validate_messages(row["messages"])
         split = row["split"]
@@ -160,6 +231,10 @@ def freeze(source, reviews, output, tokenizer, max_seq_len, *, inspected):
         selected[split].append({**row, **family})
     inspected["candidate_reviews"] = dict(Counter(row["status"] for row in review_rows))
     inspected["candidate_reviews"]["PENDING"] = inspected["candidate_reviews"].get("PENDING", 0) + len(by_id.keys() - {r["id"] for r in review_rows})
+    all_rows = [row for rows in selected.values() for row in rows]
+    inspected["lexical_flags"] = check_overlap(all_rows, historical_admission_tasks())
+    if inspected["lexical_flags"]:
+        raise ValueError("duplicate/near-duplicate or historical evaluation overlap; inspect admission audit")
     if set(selected) != QUOTAS.keys():
         raise ValueError("all three independently reviewed splits are required")
     for split, quotas in QUOTAS.items():
@@ -168,40 +243,33 @@ def freeze(source, reviews, output, tokenizer, max_seq_len, *, inspected):
         fraction = sum(len(row["messages"]) > 2 for row in selected[split]) / len(selected[split])
         if not 0.08 <= fraction <= 0.12:
             raise ValueError(f"{split}: expected approximately 10% multi-turn")
-    all_rows = [row for split in QUOTAS for row in selected[split]]
-    historical, _ = historical_tasks()
-    inspected["lexical_flags"] = check_overlap(all_rows, historical)
-    if inspected["lexical_flags"]:
-        raise ValueError("duplicate/near-duplicate questions detected; inspect audit and revise selection")
     answers = [normalized(m["content"]) for row in all_rows for m in row["messages"] if m["role"] == "assistant"]
     common = Counter(a[:8] for a in answers if len(a) >= 8).most_common(20)
     inspected["answer_prefix_concentration"] = common
     if common and common[0][1] > len(answers) * 0.02:
         raise ValueError("answer opening exceeds 2% concentration")
-    with report_directory(output) as directory:
-        stats = {}
-        for split in QUOTAS:
-            selected[split].sort(key=lambda row: row["id"])
-            path = directory / f"{split}.jsonl"
-            write_rows(path, selected[split])
-            stats[split] = {**metrics(StrictChatDataset(path, tokenizer, max_seq_len)), "categories": QUOTAS[split]}
-        write_rows(directory / "reviews.jsonl", review_rows)
-        document = {"files": {p.name: file_info(p) for p in directory.iterdir()},
-                    "candidates": file_info(source), "historical_benchmark": file_info(ROOT / BENCHMARK),
-                    "tokenizer": tokenizer.fingerprint, "max_seq_len": max_seq_len,
-                    "statistics": stats, "audit": inspected}
-        write_json(directory / "manifest.json", {"schema_version": 1, "status": "FROZEN",
-                                                "content_id": identity(document), "identity": document})
+    return {split: sorted(rows, key=lambda row: row["id"]) for split, rows in selected.items()}
 
 
 def frozen_manifest(path, tokenizer, max_seq_len):
     manifest = read_json(path / "manifest.json")
     data = manifest["identity"]
-    if (manifest["status"] != "FROZEN" or manifest["schema_version"] != 1
+    if (manifest["status"] != "FROZEN" or manifest["schema_version"] != 2
             or manifest["content_id"] != identity(data)
             or (data["tokenizer"], data["max_seq_len"]) != (tokenizer.fingerprint, max_seq_len)):
         raise ValueError("incompatible frozen SFT manifest")
     verify_file(ROOT / BENCHMARK, data["historical_benchmark"])
     for name in ("train.jsonl", "val.jsonl", "test.jsonl", "reviews.jsonl"):
         verify_file(path / name, data["files"][name])
+    verify_file(KNOWLEDGE, data["knowledge_probes"])
+    source = verified_path(data["candidates"])
+    candidates = {row["id"]: row for row in verify_candidates(source, data["original_batches"])}
+    if len(candidates) < 8000:
+        raise ValueError("frozen corpus has fewer than 8000 original candidates")
+    reviews = list(records(path / "reviews.jsonl"))
+    verify_review_evidence(reviews, data["review_evidence"])
+    selected = reviewed_splits(candidates, reviews, {})
+    for split, expected in selected.items():
+        if list(records(path / f"{split}.jsonl")) != expected:
+            raise ValueError(f"{split}: frozen rows do not match independent admission")
     return manifest

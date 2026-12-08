@@ -17,7 +17,7 @@ from .corpus_utils import file_info
 from .sft import sft_batch_factory
 from .text_policy import checkpoint_text_policy
 from .tokenizer import END_OF_TURN_ID, MiniLLMTokenizer
-from .train import DIAGNOSTIC_ONLY, TrainingOptions, _train_step, evaluate, fit, load_model_checkpoint
+from .train import DIAGNOSTIC_ONLY, NumericalError, TrainingOptions, _train_step, evaluate, fit, load_model_checkpoint
 from .training_manifest import implementation_identity, write_json
 from .v5_sft_data import CONFIG, QUOTAS, ROOT, StrictChatDataset, frozen_manifest, write_rows
 from .v4_language_scaling import FINGERPRINT
@@ -111,12 +111,22 @@ def _write_or_verify(path, value):
         write_json(path, value)
 
 
+def diagnostic_selection(rows, settings):
+    simple = [row for row in rows if len(row["messages"]) == 2 and len(row["messages"][1]["content"]) <= 35]
+    if len(simple) < settings["diagnostic"]["examples"]:
+        raise ValueError("Train contains fewer than 32 short single-turn diagnostic candidates")
+    return random.Random(settings["seed"]).sample(simple, settings["diagnostic"]["examples"])
+
+
 def train_experiment(settings, mode, resume, *, base):
     tokenizer, checkpoint, evidence = base
     out, report, dataset = (ROOT / settings[key] for key in ("out", "report", "dataset"))
     if (report / "test-unlock.json").exists() or (report / "unseen/protocol-lock.json").exists():
         raise ValueError("the final evaluation protocol and training artifacts are locked")
     frozen = frozen_manifest(dataset, tokenizer, settings["max_seq_len"])
+    from .v5_sft_evaluation import diagnostic_binding, frozen_generalization, verify_diagnostic
+    generalization = dataset.with_name("generalization")
+    frozen_generalization(generalization, dataset, frozen)
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.use_deterministic_algorithms(True)
     if not (report / "gpu-preflight/probe.json").exists():
@@ -133,30 +143,30 @@ def train_experiment(settings, mode, resume, *, base):
     execution = implementation_identity(CONFIG, ROOT / "scripts/run_v5_language_sft_5k.py",
                                         ROOT / "scripts/generate_v5_sft_data.py")
     provenance = {"implementation": execution, "frozen_dataset": file_info(dataset / "manifest.json"),
-                  "base": evidence}
+                  "base": evidence, "frozen_dataset_content_id": frozen["content_id"],
+                  "generalization": file_info(generalization / "manifest.json")}
     kwargs = {key: settings[key] for key in ("epochs", "batch_size", "grad_accum", "precision", "device", "threads",
                                              "lr", "min_lr", "warmup_ratio", "weight_decay", "grad_clip",
                                              "seed", "grad_checkpointing", "save_every")}
     metadata = {"scope": DIAGNOSTIC_ONLY, "dataset_content_id": frozen["content_id"]}
     diagnostic = mode == "diagnose"
+    spec = settings["diagnostic"]
+    picked = diagnostic_selection(rows, settings)
+    diagnostic_data = StrictChatDataset(path, tokenizer, settings["max_seq_len"], rows=picked)
     if diagnostic:
-        spec = settings["diagnostic"]
-        simple = [row for row in rows if len(row["messages"]) == 2 and len(row["messages"][1]["content"]) <= 35]
-        picked = random.Random(settings["seed"]).sample(simple, spec["examples"])
         _write_or_verify(report / "diagnostic-selection.json", [row["id"] for row in picked])
-        train = StrictChatDataset(path, tokenizer, settings["max_seq_len"], rows=picked)
+        train = diagnostic_data
         val = train
         out = out / "diagnostic"
         kwargs.update(lr=spec["lr"], min_lr=spec["min_lr"], max_steps=spec["updates"],
                       val_every=20, log_every=1, milestone_steps=tuple(range(0, spec["updates"] + 1, 20)))
         metadata["experiment"] = "overfit32"
     else:
-        from .v5_sft_evaluation import _receipt
-        diagnostic_report = report / "diagnostic-result"
-        diagnosis = read_json(diagnostic_report / "manifest.json")
-        _receipt(diagnostic_report, diagnosis["binding"])
-        if diagnosis["dataset_content_id"] != frozen["content_id"] or diagnosis["updates"] != settings["diagnostic"]["updates"]:
-            raise ValueError("the 32-example diagnostic must be completed for this frozen corpus")
+        if not (report / "diagnostic-result" / "manifest.json").is_file():
+            raise ValueError("formal training requires a completed 32-sample frozen-corpus diagnosis")
+        binding, curve, nonfinite = diagnostic_binding(tokenizer, picked, report, out / "diagnostic",
+                                                      frozen, evidence, diagnostic_data, spec["updates"])
+        verify_diagnostic(report / "diagnostic-result", picked, tokenizer, binding, curve, nonfinite)
         provenance["diagnostic"] = file_info(report / "diagnostic-result/manifest.json")
         path_val = dataset / "val.jsonl"
         val_rows = list(records(path_val))
@@ -187,11 +197,20 @@ def train_experiment(settings, mode, resume, *, base):
         baseline = evaluate(model.to(DEVICE), train, DEVICE, batch_size=1,
                             pad_token_id=model.cfg.pad_token_id, ignore_index=model.cfg.ignore_index)
         _write_or_verify(report / "diagnostic-base-loss.json", baseline)
-    result = fit(opts, model, tokenizer, train, val, mode="sft", batch_factory=factory)
+    try:
+        result = fit(opts, model, tokenizer, train, val, mode="sft", batch_factory=factory)
+    except NumericalError as exc:
+        if diagnostic:
+            import json
+            with (report / "diagnostic-numerical-errors.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n")
+        raise
     if result["stop_reason"] == "target_reached":
         if diagnostic:
             from .v5_sft_evaluation import diagnostic_result
-            diagnostic_result(model, tokenizer, picked, report, out, frozen["content_id"], result)
+            binding, curve, nonfinite = diagnostic_binding(tokenizer, picked, report, out, frozen,
+                                                           evidence, diagnostic_data, spec["updates"])
+            diagnostic_result(model, tokenizer, picked, report, binding, curve, nonfinite)
         else:
             steps = [r for r in records(out / "training-log.jsonl") if r["event"] == "train"]
             if [r["global_step"] for r in steps] != list(range(1, result["steps"] + 1)):
@@ -237,7 +256,8 @@ def main():
                 gpu_probe(settings, base[1], base[2], report)
             elif args.command == "evaluate":
                 from .v5_sft_evaluation import evaluate_experiment
-                evaluate_experiment(settings, base, report, args.generalization)
+                evaluate_experiment(settings, base, report, args.generalization or
+                                    (ROOT / settings["dataset"]).with_name("generalization"))
             elif args.command == "baseline-knowledge":
                 from .v5_sft_evaluation import baseline_knowledge
                 baseline_knowledge(base, report / "baseline-knowledge", DEVICE)

@@ -93,11 +93,31 @@ audit() {
 train_stage() {
   command="$1"
   directory="$2"
-  if [ -f "$directory/state.pt" ]; then
-    "$python" -u scripts/run_v5_language_sft_5k.py "$command" --resume state.pt
-  else
-    "$python" -u scripts/run_v5_language_sft_5k.py "$command"
+  resume=()
+  if [ -f "$directory/state.pt" ] || [ -f "$directory/state.prev.pt" ]; then
+    state=$("$python" - "$directory" <<'PYTHON'
+from pathlib import Path
+import sys
+
+from minillm.checkpoint import load_training_state
+
+for name in ("state.pt", "state.prev.pt"):
+    path = Path(sys.argv[1]) / name
+    if path.is_file():
+        try:
+            load_training_state(path, mmap=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"{path}: {exc}", file=sys.stderr)
+        else:
+            print(name)
+            break
+else:
+    raise SystemExit("Both recovery states are unavailable or invalid")
+PYTHON
+)
+    resume=(--resume "$state")
   fi
+  "$python" -u scripts/run_v5_language_sft_5k.py "$command" "${resume[@]}"
 }
 
 if [ ! -f "$work/collected/manifest.json" ]; then
@@ -125,6 +145,16 @@ if [ ! -f "$artifacts/frozen/manifest.json" ]; then
   mark_phase freeze
   audit freeze
 fi
+if [ ! -f "$artifacts/generalization/manifest.json" ]; then
+  mark_phase generalization_generation
+  start_server "$teacher" 18144 8192 8 "$work/generalization-generator-server.log"
+  "$python" -u scripts/build_v5_sft_generalization.py generate "$work/generalization" --weights "$teacher" --port 18144
+  stop_server
+  mark_phase generalization_review
+  start_server "$reviewer" 18145 12288 6 "$work/generalization-reviewer-server.log"
+  PYTHONPATH="$work/deps${PYTHONPATH:+:$PYTHONPATH}" "$python" -u scripts/build_v5_sft_generalization.py review     "$work/generalization" --weights "$reviewer" --embedding "$models/bge-small-zh-v1.5" --port 18145
+  stop_server
+fi
 if [ ! -f "$reports/diagnostic-result/manifest.json" ]; then
   mark_phase diagnostic
   train_stage diagnose "$runs/diagnostic"
@@ -137,6 +167,6 @@ mark_phase unseen_generation
 "$python" -u scripts/evaluate_v5_sft_unseen.py generate
 mark_phase unseen_review
 start_server "$reviewer" 18145 12288 6 "$work/reviewer-server.log"
-"$python" -u scripts/evaluate_v5_sft_unseen.py review
+"$python" -u scripts/evaluate_v5_sft_unseen.py review --weights "$reviewer"
 stop_server
 mark_phase COMPLETE

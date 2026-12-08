@@ -9,6 +9,7 @@ import torch
 from minillm import train as trainer
 from minillm.checkpoint import load_training_state
 from minillm.config import MINILLM_NANO
+from minillm.corpus_utils import CorpusError
 from minillm.model import MiniLLM
 from minillm.quantization_provenance import verify_quantized_tensors
 from minillm.quantize import quantize_model
@@ -65,7 +66,10 @@ def test_quantization_provenance_rejects_tensor_changes(location):
         verify_quantized_tensors(corrupted, model)
 
 
-def test_strict_sft_epoch_tail_and_resume(tmp_path, tiny_tokenizer, monkeypatch):
+@pytest.mark.parametrize("state_file", ("state.pt", "state.prev.pt"))
+@pytest.mark.parametrize("device", ("cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))))
+def test_strict_sft_epoch_tail_and_resume(tmp_path, tiny_tokenizer, monkeypatch, state_file, device):
     rows = [example("a", "天空是什么颜色？", "天空是蓝色的。"),
             example("b", "窗户要关吗？", "下雨了，先关窗吧。"),
             example("c", "春天到了吗？", "院子里的花开了。")]
@@ -74,6 +78,7 @@ def test_strict_sft_epoch_tail_and_resume(tmp_path, tiny_tokenizer, monkeypatch)
     dataset = StrictChatDataset(path, tiny_tokenizer, 128)
     cfg = MINILLM_NANO.copy()
     cfg.vocab_size = tiny_tokenizer.vocab_size
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.manual_seed(42)
     initial = MiniLLM(cfg)
 
@@ -81,7 +86,7 @@ def test_strict_sft_epoch_tail_and_resume(tmp_path, tiny_tokenizer, monkeypatch)
         out = tmp_path / name
         model = copy.deepcopy(initial)
         opts = TrainingOptions(out=str(out), epochs=2, batch_size=1, grad_accum=2,
-                               save_every=1, val_every=2, log_every=1, device="cpu",
+                               save_every=1, val_every=2, log_every=1, device=device,
                                precision="fp32", threads=1, grad_checkpointing=True,
                                milestone_steps=(0, 2, 4), validate_before_milestone=True, cosine_final_update=True,
                                provenance={"test": "sft full replay"},
@@ -102,7 +107,7 @@ def test_strict_sft_epoch_tail_and_resume(tmp_path, tiny_tokenizer, monkeypatch)
     with monkeypatch.context() as patch:
         patch.setattr(trainer, "_train_step", stop_at_epoch)
         assert run("resumed")["stop_reason"] == "SIGTERM"
-    assert run("resumed", "state.prev.pt")["stop_reason"] == "target_reached"
+    assert run("resumed", state_file)["stop_reason"] == "target_reached"
     uninterrupted = load_training_state(tmp_path / "continuous/state.pt")
     resumed = load_training_state(tmp_path / "resumed/state.pt")
     assert resumed["samples_seen"] == 6
@@ -113,6 +118,219 @@ def test_strict_sft_epoch_tail_and_resume(tmp_path, tiny_tokenizer, monkeypatch)
     assert resumed["optimizer"]["param_groups"][0]["lr"] == resumed["manifest"]["training"]["min_learning_rate"]
     for key, slot in resumed["optimizer"]["state"].items():
         require_identical_weights(uninterrupted["optimizer"]["state"][key], slot, "SFT AdamW recovery")
-    for name in ("python",):
-        assert resumed["rng"][name] == uninterrupted["rng"][name]
+    assert resumed["rng"]["python"] == uninterrupted["rng"]["python"]
     assert torch.equal(resumed["rng"]["torch"], uninterrupted["rng"]["torch"])
+    if device == "cuda":
+        for actual, expected in zip(resumed["rng"]["cuda"], uninterrupted["rng"]["cuda"], strict=True):
+            assert torch.equal(actual, expected)
+        from minillm.quantize import save_quantized
+
+        source = copy.deepcopy(initial)
+        source.load_state_dict(resumed["model"])
+        quantized = tmp_path / "resumed-int4.pt"
+        save_quantized(quantized, source, 4, 128, tokenizer_fingerprint=tiny_tokenizer.fingerprint)
+        payload = torch.load(quantized, map_location="cpu", weights_only=True)
+        comparison = copy.deepcopy(initial)
+        comparison.load_state_dict(uninterrupted["model"])
+        verify_quantized_tensors(payload, comparison)
+    assert torch.equal(resumed["rng"]["torch"], uninterrupted["rng"]["torch"])
+
+
+@pytest.fixture
+def original_batch(tmp_path):
+    from minillm.corpus_utils import identity
+    from minillm.training_manifest import write_json
+    from minillm.v5_sft_provenance import reference, replay_batch
+
+    receipt = tmp_path / "receipt.json"
+    raw = tmp_path / "raw.jsonl"
+    manifest = tmp_path / "batch.json"
+    write_json(receipt, {"model": "local-teacher", "scope": "training_allowed", "source": "test source",
+                         "evidence": "fixture license", "historical_answers_visible": False,
+                         "prompt": "fixture prompt", "parameters": {"seed": 42}, "usage": {"calls": 0},
+                         "api_calls": 0, "allowed_splits": ["train"]})
+    rows = [dict(example(f"row{i}", f"测试问题第{i}条怎么写？", "这是测试答案。"),
+                 topic="测试", fact_family="事实", question_family="问题", dialogue_family="对话")
+            for i in range(50)]
+    write_rows(raw, rows)
+    write_json(manifest, {"schema_version": 2, "mode": "offline", "batch": {"id": "fixture", "split": "train"},
+                          "model": "local-teacher", "authorization": reference(receipt),
+                          "originals": [reference(raw)]})
+    _, candidates = replay_batch(manifest)
+    assert candidates[0]["message_sha256"] == identity(rows[0]["messages"])
+    return receipt, manifest, candidates
+
+
+@pytest.mark.parametrize("change", ("split", "message", "model", "scope", "batch", "allowed"))
+def test_freeze_rejects_rehashed_candidate_change(tmp_path, original_batch, change):
+    from minillm.corpus_utils import identity
+    from minillm.v5_sft_data import freeze
+
+    receipt, manifest, candidates = original_batch
+    row = candidates[0]
+    if change == "split":
+        row["split"] = "val"
+    elif change == "message":
+        row["messages"][1]["content"] = "替换后的答案。"
+    elif change == "model":
+        row["generation"]["model"] = "different-model"
+    elif change == "scope":
+        row["generation"]["scope"] = "evaluation_only"
+    elif change == "batch":
+        row["generation"]["batch"] = "absent"
+    else:
+        row["generation"]["allowed_splits"] = ["train", "val", "test"]
+    row["message_sha256"] = identity(row["messages"])
+    source = tmp_path / "candidates.jsonl"
+    write_rows(source, candidates)
+    with pytest.raises(ValueError, match="differs from original batch"):
+        freeze(source, tmp_path / "reviews.jsonl", tmp_path / "frozen", None, 512,
+               inspected={}, batch_manifests=[manifest], review_evidence=[receipt])
+
+
+@pytest.mark.parametrize("scope, exposed", (("evaluation_only", False), ("training_allowed", True)))
+def test_original_authorization_cannot_admit_training(original_batch, scope, exposed):
+    from minillm.assessment_io import read_json
+    from minillm.training_manifest import write_json
+    from minillm.v5_sft_provenance import reference, replay_batch
+
+    receipt, manifest, _ = original_batch
+    auth = read_json(receipt)
+    auth.update(scope=scope, historical_answers_visible=exposed)
+    del auth["allowed_splits"]
+    write_json(receipt, auth)
+    batch = read_json(manifest)
+    batch["authorization"] = reference(receipt)
+    write_json(manifest, batch)
+    with pytest.raises(ValueError, match="batch split outside authorization"):
+        replay_batch(manifest)
+
+
+def test_historical_cloze_is_visible_to_prefreeze_screen():
+    from minillm.v5_sft_data import historical_admission_tasks
+
+    history = historical_admission_tasks()
+    probe = next(row for row in history if row["id"].endswith("-cloze"))
+    train = example("polluted", probe["prompt"], probe["reference"])
+    assert [f"historical:{probe['id']}", "polluted"] in check_overlap([train], history)
+    complete = example("also-polluted", probe["prompt"] + probe["reference"], "对。")
+    assert [f"historical:{probe['id']}:completed", "also-polluted"] in check_overlap([complete], history)
+    shared_answer = example("shared-answer", "你刚才记住的词是什么？", probe["reference"])
+    assert not check_overlap([shared_answer], history)
+
+
+def test_test_unlock_requires_lock_and_selected_checkpoint(tmp_path):
+    from minillm.v5_sft_evaluation import TEST_NODES, test_receipt as access_test
+
+    lock = tmp_path / "lock.json"
+    binding = {"test_nodes": list(TEST_NODES), "inputs": {}}
+    with pytest.raises(ValueError, match="immutable Validation"):
+        access_test(lock, binding, "base20m", tmp_path / "test")
+    with pytest.raises(ValueError, match="only Base"):
+        access_test(lock, binding, "epoch2", tmp_path / "test")
+
+
+@pytest.mark.parametrize("changed", ("model", "dataset", "generalization", "protocol", "cached"))
+def test_test_cache_revalidates_inputs_and_predictions(tmp_path, changed):
+    from minillm.assessment_io import publish_manifest
+    from minillm.training_manifest import write_json
+    from minillm.v5_sft_evaluation import TEST_NODES, test_receipt as access_test
+    from minillm.v5_sft_provenance import reference
+
+    lock, cache = tmp_path / "lock.json", tmp_path / "test"
+    names = ("model", "dataset", "generalization", "protocol")
+    for name in names:
+        (tmp_path / name).write_text("original")
+    expected = {"test_nodes": list(TEST_NODES), "inputs": {n: reference(tmp_path / n) for n in names}}
+    write_json(lock, expected)
+    binding = access_test(lock, expected, "best_fp32", cache)
+    cache.mkdir()
+    for name in ("result.json", "chat-test.jsonl", "chat-test-generated.jsonl"):
+        (cache / name).write_text("fixture report")
+    publish_manifest(cache, "manifest.json", {"binding": binding})
+    assert access_test(lock, expected, "best_fp32", cache) == binding
+    (cache / "chat-test.jsonl" if changed == "cached" else tmp_path / changed).write_text("tampered")
+    with pytest.raises(CorpusError, match="SHA256"):
+        access_test(lock, expected, "best_fp32", cache)
+
+
+@pytest.mark.parametrize("failure", ("loss", "matches", "ends", "roles", "nonfinite"))
+def test_diagnostic_recomputes_gate_from_raw_generations(tiny_tokenizer, tmp_path, failure):
+    from minillm.assessment_io import publish_manifest
+    from minillm.tokenizer import USER_ID
+    from minillm.training_manifest import write_json
+    from minillm.v5_sft_evaluation import verify_diagnostic
+
+    tokenizer = tiny_tokenizer
+    answer = tokenizer.decode(tokenizer.encode("你好"))
+    picked = [example(str(i), "你好吗？", answer) for i in range(32)]
+    predictions = []
+    for i, row in enumerate(picked):
+        ids = tokenizer.encode(answer)
+        if failure == "matches" and i < 4:
+            ids = []
+        if failure == "roles" and i == 0:
+            ids = [USER_ID, *ids]
+        text = tokenizer.decode(ids)
+        if failure != "ends" or i >= 4:
+            ids.append(END_OF_TURN_ID)
+        predictions.append({"id": row["id"], "prompt": row["messages"][:1], "reference": answer,
+                            "strategy": "greedy", "seed": 42, "turn": 1, "text": text, "generated_ids": ids,
+                            "exact_surface_match": True, "end_of_turn": True, "role_confusion": False})
+    write_rows(tmp_path / "predictions.jsonl", predictions)
+    write_json(tmp_path / "result.json", {"status": "PASS"})
+    binding = {"fixture": True}
+    publish_manifest(tmp_path, "manifest.json", {"binding": binding})
+    curve = [{"loss": .10001 if failure == "loss" else .1}]
+    with pytest.raises(ValueError, match="formal diagnostic failed"):
+        verify_diagnostic(tmp_path, picked, tokenizer, binding, curve, int(failure == "nonfinite"))
+
+
+def test_incomplete_generalization_cannot_be_frozen(tmp_path):
+    from minillm.v5_sft_evaluation import generalization_rows
+
+    with pytest.raises(ValueError, match="required"):
+        generalization_rows(None, [], [], [])
+    source = tmp_path / "incomplete.jsonl"
+    source.touch()
+    with pytest.raises(ValueError, match="incomplete"):
+        generalization_rows(source, [], [], [])
+
+
+def test_prefreeze_rejects_reviewed_historical_cloze(monkeypatch):
+    from minillm import v5_sft_data as corpus
+    from minillm.corpus_utils import identity
+
+    probe = next(row for row in corpus.historical_admission_tasks() if row["id"].endswith("-cloze"))
+    contaminated = example("cloze", probe["prompt"], probe["reference"])
+    clean = [example("v", "试验记录里刚写了哪一句？", "写的是小鱼在水里。"),
+             example("t", "我来把纸条夹在本子里吧？", "好，请放在第一页。")]
+    category = contaminated["topic_category"]
+    monkeypatch.setattr(corpus, "QUOTAS", {split: {category: 10} for split in ("train", "val", "test")})
+    # Raise the contamination error ahead of the unrelated test-only quota fixture.
+    rows = [contaminated, *clean]
+    for row, split in zip(rows, ("train", "val", "test"), strict=True):
+        row.update(split=split, message_sha256=identity(row["messages"]), generation={"model": "source"})
+    selected = {row["id"]: row for row in rows}
+    decisions = [{"id": row["id"], "message_sha256": row["message_sha256"], "status": "PASS",
+                  "reviewer": "independent", "origin": "human", "evidence": {"reason": "fixture"},
+                  **{key: row["id"] for key in corpus.FAMILIES},
+                  "checks": {key: "PASS" for key in corpus.CHECKS}} for row in rows]
+    with pytest.raises(ValueError, match="historical"):
+        corpus.reviewed_splits(selected, decisions, {})
+
+
+def test_generalization_requires_original_independent_review(tmp_path):
+    from minillm.training_manifest import write_json
+    from minillm.v5_sft_data import verify_review_evidence
+    from minillm.v5_sft_provenance import reference
+
+    artifact = tmp_path / "review.json"
+    write_json(artifact, {"reviewer": "fixture-reviewer",
+                          "rows": [{"id": "g1", "accept": True, "reason": "checked the fixture",
+                                    "message_sha256": "fixture-hash"}]})
+    review = {"id": "g1", "reviewer": "fixture-reviewer", "message_sha256": "fixture-hash", "evidence": {"artifact": str(artifact), "reason": "checked the fixture"}}
+    verify_review_evidence([review], [reference(artifact)])
+    review["evidence"]["artifact"] = str(tmp_path / "unrelated.json")
+    with pytest.raises(ValueError, match="missing linked reviewer artifact"):
+        verify_review_evidence([review], [reference(artifact)])
