@@ -152,7 +152,8 @@ if [ ! -f "$artifacts/generalization/manifest.json" ]; then
   stop_server
   mark_phase generalization_review
   start_server "$reviewer" 18145 12288 6 "$work/generalization-reviewer-server.log"
-  PYTHONPATH="$work/deps${PYTHONPATH:+:$PYTHONPATH}" "$python" -u scripts/build_v5_sft_generalization.py review     "$work/generalization" --weights "$reviewer" --embedding "$models/bge-small-zh-v1.5" --port 18145
+  PYTHONPATH="$work/deps${PYTHONPATH:+:$PYTHONPATH}" "$python" -u scripts/build_v5_sft_generalization.py review \
+    "$work/generalization" --weights "$reviewer" --embedding "$models/bge-small-zh-v1.5" --port 18145
   stop_server
 fi
 if [ ! -f "$reports/diagnostic-result/manifest.json" ]; then
