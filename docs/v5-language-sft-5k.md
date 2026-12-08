@@ -10,12 +10,13 @@
 | 正式候选生成 | 本机 Qwen3-4B 完成 98 个主题清单，继续从磁盘断点生成。外部生成 API 开销为 0。 |
 | 数据准入 | 用实际本机 CUDA 推理记录重放一个完成单元，逐条核对 5 条候选的原始消息和模型路径。原有 155 条也已从原始授权和文件重新登记。 |
 | 当前 SFT 专项 | CPU 31 项通过、2 项 CUDA 恢复用例跳过。最终 CUDA 专项 33 项通过，其中覆盖主状态、备份状态与恢复后 INT4 张量来源。 |
+| 当前全量 pytest | 干净检出 `771c09f` 上 1,138 项通过、9 项跳过。后续改动用 SFT 专项、真实 BGE 筛查和临时报告渲染测试核对。 |
 | 当前 CPU Smoke Test | 通过。覆盖语料、Tokenizer 训练、小模型预训练/SFT、INT4 导出与重载。 |
 | 正式语料及独立审核、300 条泛化集 | PENDING。生成仍在进行，独立审核通过率及最终淘汰比例待测。 |
 | 冻结集 32 条正式诊断、5k GPU SFT | PENDING。待冻结与审核通过后执行。训练时间、输入及 Assistant 监督 Token、显存待测。 |
 | 正式评测、最佳 INT4、97 题干扰项复核 | PENDING。待完成正式训练和 Validation 选模。 |
 
-截至 2026-12-08 17:46 CST，本轮已写入 221 条候选结果，221 条通过结构筛查。已记录 319 次本地推理响应，含主题规划和重试，共 89,772 个输入 Token、66,901 个输出 Token。
+截至 2026-12-08 17:59 CST，本轮已写入 585 条候选结果，585 条通过结构筛查。已记录 685 次本地推理响应，含主题规划和重试，共 203,403 个输入 Token、89,486 个输出 Token。
 
 本机流水线由 `minillm-pr22-campaign.service` 持续运行。实测批次进度、推理用量和故障信息分别保存在本地 `artifacts/v5-language-sft-5k-v1/campaign-v1/generation/*progress.json`、原始 `*.attempt-*.json` 和 `supervisor.log`。专项日志和 CPU Smoke Test 见 `reports/v5-language-sft-5k-v1/pr22-fixes/`。此前的预诊断证据仍位于 `candidate-probe32/`。
 
