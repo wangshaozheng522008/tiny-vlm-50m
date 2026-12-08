@@ -46,12 +46,15 @@ def bind_candidate(row, key, spec, model, receipt):
     if spec["split"] not in allowed:
         raise ValueError("batch split outside authorization or contaminated generation context")
     validate_messages(row["messages"])
+    message_sha = identity(row["messages"])
+    if row.get("split", spec["split"]) != spec["split"] or row.get("message_sha256", message_sha) != message_sha:
+        raise ValueError("original row metadata differs from its registered split or messages")
     candidate = {**row, **{k: spec[k] for k in ("topic", "topic_category") if k in spec}}
     if (candidate.get("topic_category") not in TRAIN
             or any(not isinstance(candidate.get(k), str) or not candidate[k].strip() for k in FIELDS[:-1])):
         raise ValueError("invalid original topic/category/family")
     return {**{k: candidate[k] for k in FIELDS}, "id": key, "split": spec["split"],
-            "message_sha256": identity(candidate["messages"]),
+            "message_sha256": message_sha,
             "generation": {"batch": spec["id"], "model": model, "scope": receipt["scope"],
                            "authorization_sha256": identity(receipt), "allowed_splits": allowed}}
 

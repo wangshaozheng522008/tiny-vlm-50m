@@ -193,9 +193,17 @@ def semantic_screen(rows, history, model_dir, out):
     from transformers import AutoModel, AutoTokenizer
 
     checkpoints = {p.name: file_info(p) for p in model_dir.iterdir() if p.is_file()}
-    texts = [h["prompt"] for h in history]
-    texts.extend(" ".join(m["content"] for m in row["messages"] if m["role"] == "user") for row in rows)
+    history_views = []
+    for j, row in enumerate(history):
+        history_views.append((j, row["prompt"]))
+        if isinstance(row.get("reference"), str):
+            history_views.append((j, row["prompt"] + " " + row["reference"]))
+    chats = [" ".join(m["content"] for m in row["messages"] if m["role"] == "user") for row in rows]
+    turn_views = [(i, m["content"] + " " + row["messages"][turn + 1]["content"])
+                  for i, row in enumerate(rows) for turn, m in enumerate(row["messages"]) if m["role"] == "user"]
+    texts = [text for _, text in history_views] + chats + [text for _, text in turn_views]
     binding = {"source": BGE, "files": checkpoints, "input": identity(texts),
+               "history_views": identity(history_views), "turn_views": identity(turn_views),
                "cross_split_threshold": .93, "same_split_threshold": .962,
                "historic_review_min": .75, "cross_split_review_min": .79}
     if out.exists():
@@ -213,10 +221,18 @@ def semantic_screen(rows, history, model_dir, out):
             output = model(**inputs.to(device)).last_hidden_state[:, 0]
             vectors.append(torch.nn.functional.normalize(output, dim=-1))
         embedding = torch.cat(vectors)
-        candidates = embedding[len(history):]
-        historical = candidates @ embedding[:len(history)].T
-        borderline = [[f"historical:{history[j]['id']}", rows[i]["id"], float(historical[i, j])]
-                      for i, j in (historical >= binding["historic_review_min"]).nonzero().tolist()]
+        history_vectors = embedding[:len(history_views)]
+        candidates = embedding[len(history_views):len(history_views) + len(rows)]
+        turns = embedding[len(history_views) + len(rows):]
+        history_matches = {}
+        for vectors, owners in ((candidates, range(len(rows))), (turns, [i for i, _ in turn_views])):
+            for start in range(0, len(owners), 256):
+                scores = vectors[start:start+256] @ history_vectors.T
+                for i, j in (scores >= binding["historic_review_min"]).nonzero().tolist():
+                    pair = history_views[j][0], owners[start+i]
+                    history_matches[pair] = max(history_matches.get(pair, 0), float(scores[i, j]))
+        borderline = [[f"historical:{history[j]['id']}", rows[i]["id"], score]
+                      for (j, i), score in sorted(history_matches.items())]
         edges = []
         split_codes = torch.tensor([("train", "val", "test").index(row["split"]) for row in rows], device=device)
         for start in range(0, len(rows), 128):

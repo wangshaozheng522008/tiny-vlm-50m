@@ -148,8 +148,9 @@ def main():
         return
 
     history = historical_admission_tasks()
-    reference = [{**row, "prompt": row["messages"][0]["content"],
-                  "reference": row["messages"][1]["content"]} for row in (*train, *val, *test)] + history
+    reference = [{"prompt": row["messages"][turn]["content"],
+                  "reference": row["messages"][turn + 1]["content"]}
+                 for row in (*train, *val, *test) for turn in range(0, len(row["messages"]), 2)] + history
     cases, raw = {}, []
     for row in read_json(generated):
         prompt = prompts[row["id"]]

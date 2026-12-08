@@ -334,3 +334,61 @@ def test_generalization_requires_original_independent_review(tmp_path):
     review["evidence"]["artifact"] = str(tmp_path / "unrelated.json")
     with pytest.raises(ValueError, match="missing linked reviewer artifact"):
         verify_review_evidence([review], [reference(artifact)])
+
+
+def test_generalization_freeze_binds_anchor_and_review(tmp_path, monkeypatch):
+    from minillm import v5_sft_evaluation as evaluation
+    from minillm.corpus_utils import identity
+    from minillm.training_manifest import write_json
+    from minillm.v5_sft_data import CHECKS
+
+    kinds = tuple(evaluation.GENERALIZATION_QUOTAS)
+    monkeypatch.setattr(evaluation, "GENERALIZATION_QUOTAS", dict.fromkeys(kinds, 1))
+    monkeypatch.setattr(evaluation, "historical_admission_tasks", lambda: [])
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    anchors = [
+        dict(example("fact", "海风会带来什么气味？", "有时会闻到海水和海藻的气味。"),
+             fact_family="海风气味", question_family="问气味"),
+        dict(example("expression", "写一句便条告诉姐姐水壶放在窗下。", "姐姐，水壶放在窗下。"),
+             fact_family="水壶位置", question_family="通知物品位置"),
+    ]
+    write_rows(dataset / "train.jsonl", anchors)
+    for split in ("val", "test"):
+        write_rows(dataset / f"{split}.jsonl", [])
+    receipt = tmp_path / "review.json"
+    reviewer = "independent fixture reviewer"
+    cases = [
+        dict(example("g-fact", "在海边闻到一股咸腥味，可能从哪儿来？", "可能是海水和海藻的气味随风吹过来。"),
+             fact_family="海风气味", question_family="海边咸腥味来源"),
+        dict(example("g-expression", "用短信跟室友说雨伞在玄关左边。", "雨伞在玄关左边。"),
+             fact_family="雨伞位置", question_family="通知物品位置"),
+        dict(example("g-unseen", "印刷时活字可以重新排列吗？", "可以，活字用过之后还能拆开重新排列。"),
+             fact_family="活字重排", question_family="印刷排字"),
+    ]
+    for row, anchor, kind in zip(cases, (*anchors, None), kinds, strict=True):
+        row.update(topic_category=kind, source={"model": "fixture generator", "evidence": "fixture"})
+        if anchor:
+            row.update(anchor_id=anchor["id"], anchor_message_sha256=identity(anchor["messages"]))
+        row["review"] = {"reviewer": reviewer, "origin": "independent_model",
+                         "message_sha256": identity(row["messages"]),
+                         "evidence": {"artifact": str(receipt), "reason": "fixture decision"},
+                         "checks": dict.fromkeys((*CHECKS, "family_membership", "anchor_relationship"), "PASS")}
+    write_json(receipt, {"reviewer": reviewer, "rows": [
+        {"id": row["id"], "accept": True, "reason": "fixture decision",
+         "message_sha256": identity(row["messages"])} for row in cases]})
+    source, target = tmp_path / "general.jsonl", tmp_path / "generalization"
+    write_rows(source, cases)
+    frozen = {"content_id": "frozen-fixture"}
+    evaluation.freeze_generalization(source, target, dataset, frozen, [receipt])
+    assert evaluation.frozen_generalization(target, dataset, frozen) == cases
+    with pytest.raises(ValueError, match="corpus identity differs"):
+        evaluation.frozen_generalization(target, dataset, {"content_id": "another-corpus"})
+    cases[0]["anchor_message_sha256"] = "different-anchor"
+    changed = tmp_path / "wrong-anchor.jsonl"
+    write_rows(changed, cases)
+    with pytest.raises(ValueError, match="anchor message hash"):
+        evaluation.generalization_rows(changed, anchors, [], [])
+    receipt.write_text("{}")
+    with pytest.raises(CorpusError, match="SHA256"):
+        evaluation.frozen_generalization(target, dataset, frozen)
