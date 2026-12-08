@@ -156,6 +156,25 @@ if [ ! -f "$artifacts/generalization/manifest.json" ]; then
     "$work/generalization" --weights "$reviewer" --embedding "$models/bge-small-zh-v1.5" --port 18145
   stop_server
 fi
+if [ -f "$work/gpu-sft-not-before" ] && [ ! -f "$reports/training-complete.json" ]; then
+  read -r not_before < "$work/gpu-sft-not-before"
+  if ! [[ "$not_before" =~ ^[0-9]+$ ]]; then
+    printf 'Invalid GPU SFT start timestamp in %s\n' "$work/gpu-sft-not-before" >&2
+    exit 1
+  fi
+  if [ "$(date +%s)" -lt "$not_before" ]; then
+    mark_phase waiting_for_scheduled_gpu_sft
+    while [ "$(date +%s)" -lt "$not_before" ]; do
+      remaining=$((not_before - $(date +%s)))
+      if [ "$remaining" -gt 60 ]; then
+        remaining=60
+      fi
+      if [ "$remaining" -gt 0 ]; then
+        sleep "$remaining"
+      fi
+    done
+  fi
+fi
 if [ ! -f "$reports/diagnostic-result/manifest.json" ]; then
   mark_phase diagnostic
   train_stage diagnose "$runs/diagnostic"
