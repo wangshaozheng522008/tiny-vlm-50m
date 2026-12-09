@@ -32,6 +32,13 @@ REVIEW_SYSTEM = """审查简体中文聊天训练数据。逐条独立判断。d
 坏例：用户“我把你借给我的笔放前台还你，行吗？”助手“可以，我会把它还你。”助手说自己还，issue=role。
 坏例：用户“我能带这包给室友吃吗？不清楚里面有什么。”助手“他应该没事，带去吧。”无配料信息猜他人能吃，issue=fabrication。
 fact_family、question_family、dialogue_family 各给一个具体简短的标签，近义问法对相同事实采用相同标签。"""
+GROUNDING_SYSTEM = """只核对一段聊天。把用户的“我”记作用户，把助手的“我”记作助手。
+role 仅用于同一动作被写成由另一方执行。例：用户说“你结账，我去拿车”，助手说“好，我结账”，是 none。
+用户和助手分别做不同动作，或者助手答应帮用户做事，都不是角色颠倒。
+fabrication 指原文缺少地点、线路、门牌、标记、配料或人物状态，却用具体的无依据细节回答。
+条件性建议和要求查证是 none。给出不确定性后再断言未知事实，仍是 fabrication。
+先写 reason 说明依据。判错时，answer_quote 原样复制助手原句中能证明错误的连续片段，不能改写。
+通过时，answer_quote 可以为空。只有 role、fabrication、none 三种结论。"""
 PAIR_SYSTEM = """盲审同一中文用户提问下两个模型的回答。参考答案是语义或指令参考，允许另一种正确的自然说法。
 分别判断回答是否相关、语义正确、尊重格式条件、对信息不足处理得当。明显复读、乱答、角色错位或没有答到点都不通过。
 若两者各有得失，可判平。给出两边具体理由。输出每题的编号、A和B是否达标以及偏好。"""
@@ -108,7 +115,7 @@ def collect(generation, previous, work):
     return output / "candidates.jsonl"
 
 
-def audit_group(directory, index, group, port):
+def audit_group(directory, index, group, port, reviewer_path):
     path = directory / f"{index:05}.json"
     batch_id = identity([(row["id"], row["message_sha256"]) for row in group])
     if path.exists():
@@ -122,6 +129,8 @@ def audit_group(directory, index, group, port):
     fields = {"id": {"type": "integer", "minimum": 1, "maximum": len(group)},
               "reason": TEXT, "issue": {"enum": list(issues)}, **{key: TEXT for key in FAMILIES}}
     def parse(receipt):
+        if receipt.get("model") != reviewer_path:
+            raise ValueError("judgment did not come from the configured reviewer")
         results = json.loads(receipt["content"])["rows"]
         if len(results) != len(group) or {r["id"] for r in results} != set(range(1, len(group)+1)):
             raise ValueError("wrong review coverage")
@@ -131,9 +140,52 @@ def audit_group(directory, index, group, port):
 
     verdicts = until_valid(path, path, lambda n: inference(port, REVIEW_SYSTEM, json.dumps(payload, ensure_ascii=False),
                            table(fields, len(group)), seed=42000+index*5+n, limit=750, temperature=.15), parse)
-    decisions = [] if verdicts is None else [dict(r, candidate=row["id"], accept=r["issue"] == "none",
-                                                  message_sha256=row["message_sha256"])
-                                             for r, row in zip(verdicts, group, strict=True)]
+    checks = {}
+    for item in (verdicts or ()):
+        if item["issue"] != "none":
+            continue
+        number = item["id"]
+        followup = path.with_suffix(f".grounding-{number}.json")
+        messages = group[number - 1]["messages"]
+        turns = [{"用户原句": user["content"], "助手原句": assistant["content"]}
+                 for user, assistant in zip(messages[::2], messages[1::2], strict=True)]
+        answer_texts = [turn["助手原句"] for turn in turns]
+        issue_types = ("none", "role", "fabrication")
+        audit_fields = {"id": fields["id"], "reason": {**TEXT, "maxLength": 55},
+                        "answer_quote": {"type": "string", "maxLength": 45},
+                        "issue": {"enum": list(issue_types)}}
+
+        def parse_grounding(receipt):
+            if receipt.get("model") != reviewer_path:
+                raise ValueError("grounding check did not come from the configured reviewer")
+            rows = json.loads(receipt["content"])["rows"]
+            if len(rows) != 1:
+                raise ValueError("wrong grounding review coverage")
+            result = rows[0]
+            if (result["id"] != number or len(normalized(result["reason"])) < 5
+                    or result["issue"] not in issue_types):
+                raise ValueError("invalid grounding judgment")
+            quote = result["answer_quote"].strip()
+            if result["issue"] != "none" and (not quote or not any(quote in text for text in answer_texts)):
+                raise ValueError("grounding judgment must cite the answer verbatim")
+            return result
+
+        checks[number] = until_valid(followup, followup, lambda n: inference(
+            port, GROUNDING_SYSTEM, json.dumps([{"id": number, "turns": turns}], ensure_ascii=False),
+            table(audit_fields, 1), seed=52000+index*10+number*4+n, limit=310, temperature=.1),
+            parse_grounding)
+
+    decisions = []
+    for verdict, row in zip(verdicts or (), group):
+        first_issue = verdict["issue"]
+        grounding = checks.get(verdict["id"])
+        if first_issue == "none" and grounding is None:
+            continue
+        if grounding and grounding["issue"] != "none":
+            verdict = {**verdict, "reason": grounding["reason"], "issue": grounding["issue"]}
+        decisions.append({**verdict, "candidate": row["id"], "accept": verdict["issue"] == "none",
+                          "quality_issue": first_issue, "grounding": grounding,
+                          "message_sha256": row["message_sha256"]})
     write_json(path, {"binding": batch_id, "model": REVIEWER, "decisions": decisions})
     return decisions
 
@@ -141,10 +193,11 @@ def audit_group(directory, index, group, port):
 def independent_review(rows, directory, port, workers, weights):
     directory.mkdir(parents=True, exist_ok=True)
     weight_info = file_info(weights)
+    reviewer_path = str(weights.resolve())
     if weight_info["sha256"] != REVIEWER_SHA256:
         raise ValueError("independent reviewer weights differ")
     profile = {"model": REVIEWER, "weights": weight_info, "system": REVIEW_SYSTEM,
-               "model_source": REVIEWER_SOURCE,
+               "model_source": REVIEWER_SOURCE, "grounding_system": GROUNDING_SYSTEM, "reviewer_path": reviewer_path,
                "input": identity([(r["id"], r["message_sha256"]) for r in rows]), "batch_size": 2}
     profile_path = directory / "profile.json"
     if profile_path.exists() and read_json(profile_path) != profile:
@@ -153,7 +206,7 @@ def independent_review(rows, directory, port, workers, weights):
     groups = [rows[i:i+2] for i in range(0, len(rows), 2)]
     decisions = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for i, result in enumerate(pool.map(lambda args: audit_group(directory, *args, port), enumerate(groups)), 1):
+        for i, result in enumerate(pool.map(lambda args: audit_group(directory, *args, port, reviewer_path), enumerate(groups)), 1):
             decisions.update({row["candidate"]: row for row in result})
             if i % 20 == 0 or i == len(groups):
                 progress = {"groups": i, "planned_groups": len(groups), "reviewed": len(decisions),
@@ -181,7 +234,7 @@ def calibrate_reviewer(previous, work, port, workers, weights):
             correct["pass" if gold else "reject"] += 1
     ready = correct["pass"] >= 4 and correct["reject"] >= 4
     receipt = {"status": "READY" if ready else "REJECTED", "controls": file_info(source),
-               "weights": file_info(weights), "system_sha256": identity(REVIEW_SYSTEM),
+               "weights": file_info(weights), "system_sha256": identity([REVIEW_SYSTEM, GROUNDING_SYSTEM]),
                "expected": expected, "correct": dict(correct), "judgments": judgments}
     write_json(directory / "result.json", receipt)
     if not ready:
@@ -419,7 +472,7 @@ def main():
         rows = [row for row in rows if row["id"] not in historical_hits]
         calibration = read_json(args.work / "review-calibration/result.json")
         if (calibration["status"] != "READY" or calibration["weights"] != file_info(args.reviewer)
-                or calibration["system_sha256"] != identity(REVIEW_SYSTEM)):
+                or calibration["system_sha256"] != identity([REVIEW_SYSTEM, GROUNDING_SYSTEM])):
             raise ValueError("independent review requires calibrated model and prompt")
         independent_review(rows, args.work / "review", args.port, args.concurrency, args.reviewer)
         return

@@ -392,3 +392,48 @@ def test_generalization_freeze_binds_anchor_and_review(tmp_path, monkeypatch):
     receipt.write_text("{}")
     with pytest.raises(CorpusError, match="SHA256"):
         evaluation.frozen_generalization(target, dataset, frozen)
+
+
+@pytest.mark.parametrize("grounding_issue", ("none", "role", "uncited", None))
+def test_candidate_review_verifies_grounding_of_tentative_pass(tmp_path, monkeypatch, grounding_issue):
+    import json
+    from pathlib import Path
+
+    from minillm.corpus_utils import identity
+    from minillm.v5_sft_data import FAMILIES
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import audit_v5_sft_local as audit
+
+    row = example("candidate", "你能帮忙挪一下椅子吗？", "可以，我帮你挪。")
+    row["message_sha256"] = identity(row["messages"])
+    calls = []
+
+    def inference(port, system, prompt, schema, **parameters):
+        del port, schema, parameters
+        calls.append(system)
+        payload = json.loads(prompt)[0]
+        if system == audit.REVIEW_SYSTEM:
+            assert payload["dialogue"] == [m["content"] for m in row["messages"]]
+            decision = {"id": 1, "reason": "内容审核通过", "issue": "none", **dict.fromkeys(FAMILIES, "测试族")}
+        elif grounding_issue is None:
+            return {"model": "fixture-reviewer", "content": '{"rows":[]}'}
+        else:
+            assert payload["turns"] == [{"用户原句": row["messages"][0]["content"],
+                                         "助手原句": row["messages"][1]["content"]}]
+            quote = "与原文无关" if grounding_issue == "uncited" else "我帮你挪"
+            issue = "role" if grounding_issue == "uncited" else grounding_issue
+            decision = {"id": 1, "reason": "依据复核结果", "issue": issue, "answer_quote": quote}
+        return {"model": "fixture-reviewer", "content": json.dumps({"rows": [decision]})}
+
+    monkeypatch.setattr(audit, "inference", inference)
+    decisions = audit.audit_group(tmp_path, 0, [row], 0, "fixture-reviewer")
+    assert calls[0] == audit.REVIEW_SYSTEM and calls[1:] == [audit.GROUNDING_SYSTEM] * (len(calls) - 1)
+    if grounding_issue in (None, "uncited"):
+        assert decisions == []
+    else:
+        assert len(decisions) == 1
+        assert decisions[0]["grounding"]["issue"] == grounding_issue
+        assert decisions[0]["accept"] is (grounding_issue == "none")
+        assert decisions[0]["message_sha256"] == row["message_sha256"]
+    assert audit.audit_group(tmp_path, 0, [row], 0, "fixture-reviewer") == decisions
