@@ -100,7 +100,7 @@ def generate_inventory(base, batch, serial, port):
     integers = {"type": "integer", "minimum": 1, "maximum": size}
     fields = {"id": integers, "scope": {**TEXT, "maxLength": 45},
               **{key: {**TEXT, "maxLength": 15} for key in FAMILIES}}
-    seed = serial * 100 + 8001
+    seed = serial * 100 + 8001 + batch.get("seed_offset", 0)
     inventory_prompt = (f"集合：{batch['split']}。类别：{batch['topic_category']}。主题：{batch['topic']}。"
                         f"拟{size}个各不相同的细分主题素材，id从1到{size}，同一主题的不同场景或事实角度。"
                         "各标签不超过12字，scope只写细分范围，不写问句，彼此有实质区别。尽量紧凑输出。")
@@ -131,11 +131,12 @@ def generate_unit(base, unit, batch, serial, port, inventory):
     angle = ("普通日常互动", "条件和例外", "最近遇到的具体困惑", "从一个新手的角度",
              "同一题材的另一个用途", "表达不同意见", "对象或情境发生了变化", "用具体动作解释",
              "确认条件并采取行动", "与一个相邻概念做区别")[unit // 2]
-    seed = serial * 100 + 8001
+    seed = serial * 100 + 8001 + batch.get("seed_offset", 0)
     candidates = []
     for i in range(UNIT_SIZE):
         source = inventory[(first+i) % len(inventory)]
-        fields = ("q", "a", "q2", "a2") if i == multi else ("q", "a")
+        multiturn = batch.get("multiturn", i == multi)
+        fields = ("q", "a", "q2", "a2") if multiturn else ("q", "a")
         schema = {"type": "object", "properties": {key: TEXT for key in fields},
                   "required": list(fields), "additionalProperties": False}
         prompt = (f"类别：{batch['topic_category']}。细分题材：{source['scope']}。写作角度：{angle}。"
@@ -144,7 +145,7 @@ def generate_unit(base, unit, batch, serial, port, inventory):
                   "若是指令类，只提出有明确条件的简单请求并直接交付。"
                   "日常请求示例：问「门边那叠书太多，能帮我拿两本吗？」答「可以。我先把手上的篮子放下，再过来帮你拿。」"
                   + ("写两轮，q2要承接a并提出新疑问，a2回应新疑问。"
-                     if i == multi else "只写一轮。"))
+                     if multiturn else "只写一轮。"))
         key_path = path.with_suffix(f".row-{i:02}.json")
         if key_path.exists():
             saved = read_json(key_path)
@@ -161,7 +162,7 @@ def generate_unit(base, unit, batch, serial, port, inventory):
                 raise ValueError("copied writing cue or repeated turn")
             return messages
         messages = until_valid(key_path, key_path, lambda n: inference(
-            port, CHAT_SYSTEM, prompt, schema, seed=seed+i*10+n, limit=320 if i == multi else 180,
+            port, CHAT_SYSTEM, prompt, schema, seed=seed+i*10+n, limit=320 if multiturn else 180,
             temperature=.82), parse, attempts=3)
         candidate = None
         if messages:
@@ -185,6 +186,7 @@ def main():
     parser.add_argument("--port", type=int, default=18144)
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--limit-units", type=int, default=0, help="process only this many planned units")
+    parser.add_argument("--batch-plan", type=Path, help="versioned plan for targeted supplemental batches")
     args = parser.parse_args()
     if not 1 <= args.concurrency <= 24:
         parser.error("concurrency must be 1–24")
@@ -193,13 +195,18 @@ def main():
         raise ValueError("local generator weights differ")
     args.work.mkdir(parents=True, exist_ok=True)
     profile_path = args.work / "generation-profile.json"
-    batches = campaign_plan()
+    batches = read_json(args.batch_plan)["batches"] if args.batch_plan else campaign_plan()
+    if (not batches or len({batch["id"] for batch in batches}) != len(batches)
+            or any(not UNIT_SIZE <= batch["count"] <= 100 or batch["count"] % UNIT_SIZE for batch in batches)):
+        raise ValueError("invalid local generation batch plan")
     profile = {"model": MODEL, "weights": weights, "license": "Apache-2.0", "scope": "internal SFT experiment",
                "model_source": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/bc640142c66e1fdd12af0bd68f40445458f3869b",
                "backend": "llama.cpp b12810 CUDA, localhost", "batch_plan": batches,
                "historical_answers_visible": False, "external_api_calls": 0,
                "implementation": file_info(Path(__file__)), "inventory_system": PLAN_SYSTEM, "chat_system": CHAT_SYSTEM}
-    units = [(i, batch) for i in range(UNITS_PER_BATCH) for batch in batches]
+    if args.batch_plan:
+        profile["supplement_plan"] = file_info(args.batch_plan)
+    units = [(i, batch) for i in range(UNITS_PER_BATCH) for batch in batches if i < batch["count"] // UNIT_SIZE]
     if args.limit_units > 0:
         units = units[:args.limit_units]
     with (args.work / ".generation.lock").open("a") as lock:

@@ -87,7 +87,7 @@ start_server() {
 
 audit() {
   "$python" -u scripts/audit_v5_sft_local.py "$work" --previous "$artifacts/offline-batches" \
-     --reviewer "$reviewer" --embedding "$models/bge-small-zh-v1.5" --stage "$1"
+     --reviewer "$reviewer" --embedding "$models/bge-small-zh-v1.5" --stage "$@"
 }
 
 train_stage() {
@@ -136,25 +136,66 @@ if [ ! -f "$artifacts/frozen/manifest.json" ]; then
   mark_phase independent_review
   audit review
   stop_server
-  mark_phase semantic_screen
-  PYTHONPATH="$work/deps${PYTHONPATH:+:$PYTHONPATH}" audit semantic
-  mark_phase semantic_pair_review
-  start_server "$reviewer" 18145 12288 6 "$work/reviewer-server.log"
-  audit semantic-review
-  stop_server
-  mark_phase freeze
-  audit freeze
+  round=0
+  while :; do
+    if [ "$round" -gt 0 ]; then
+      printf -v supplemental '%s/supplement-%03d' "$work" "$round"
+      mark_phase "supplement_${round}_plan"
+      audit plan-supplement --round "$round"
+      if [ ! -f "$supplemental/collected/manifest.json" ]; then
+        mark_phase "supplement_${round}_generation"
+        start_server "$teacher" 18144 8192 8 "$work/generator-server.log"
+        "$python" -u scripts/generate_v5_sft_local.py "$supplemental/generation" \
+          --weights "$teacher" --batch-plan "$supplemental/plan.json"
+        stop_server
+        audit collect --round "$round"
+      fi
+      mark_phase "supplement_${round}_review"
+      start_server "$reviewer" 18145 12288 6 "$work/reviewer-server.log"
+      audit review --round "$round"
+      stop_server
+    fi
+    mark_phase "semantic_screen_round_$round"
+    PYTHONPATH="$work/deps${PYTHONPATH:+:$PYTHONPATH}" audit semantic --round "$round"
+    mark_phase "semantic_pair_review_round_$round"
+    start_server "$reviewer" 18145 12288 6 "$work/reviewer-server.log"
+    audit semantic-review --round "$round"
+    stop_server
+    mark_phase "freeze_round_$round"
+    if audit freeze --round "$round"; then
+      break
+    else
+      status=$?
+      if [ "$status" -ne 42 ]; then
+        exit "$status"
+      fi
+    fi
+    round=$((round + 1))
+  done
 fi
 if [ ! -f "$artifacts/generalization/manifest.json" ]; then
-  mark_phase generalization_generation
-  start_server "$teacher" 18144 8192 8 "$work/generalization-generator-server.log"
-  "$python" -u scripts/build_v5_sft_generalization.py generate "$work/generalization" --weights "$teacher" --port 18144
-  stop_server
-  mark_phase generalization_review
-  start_server "$reviewer" 18145 12288 6 "$work/generalization-reviewer-server.log"
-  PYTHONPATH="$work/deps${PYTHONPATH:+:$PYTHONPATH}" "$python" -u scripts/build_v5_sft_generalization.py review \
-    "$work/generalization" --weights "$reviewer" --embedding "$models/bge-small-zh-v1.5" --port 18145
-  stop_server
+  round=0
+  while :; do
+    mark_phase "generalization_generation_round_$round"
+    start_server "$teacher" 18144 8192 8 "$work/generalization-generator-server.log"
+    "$python" -u scripts/build_v5_sft_generalization.py generate "$work/generalization" \
+      --weights "$teacher" --port 18144 --round "$round"
+    stop_server
+    mark_phase "generalization_review_round_$round"
+    start_server "$reviewer" 18145 12288 6 "$work/generalization-reviewer-server.log"
+    if PYTHONPATH="$work/deps${PYTHONPATH:+:$PYTHONPATH}" "$python" -u scripts/build_v5_sft_generalization.py review \
+      "$work/generalization" --weights "$reviewer" --embedding "$models/bge-small-zh-v1.5" --port 18145 --round "$round"; then
+      stop_server
+      break
+    else
+      status=$?
+      stop_server
+      if [ "$status" -ne 42 ]; then
+        exit "$status"
+      fi
+    fi
+    round=$((round + 1))
+  done
 fi
 if [ -f "$work/gpu-sft-not-before" ] && [ ! -f "$reports/training-complete.json" ]; then
   read -r not_before < "$work/gpu-sft-not-before"

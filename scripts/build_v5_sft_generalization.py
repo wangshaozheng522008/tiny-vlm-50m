@@ -18,6 +18,7 @@ from minillm.v5_sft_data import (CHECKS, CONFIG, ROOT, check_overlap, frozen_man
                                 historical_admission_tasks, normalized, validate_messages, write_rows)
 from minillm.v5_sft_evaluation import GENERALIZATION_QUOTAS, freeze_generalization
 from minillm.v5_sft_experiment import base_assets
+from minillm.v5_sft_provenance import reference as file_reference, verified_path
 
 TEACH = """你正在编写简体中文单轮问答，答案用1至3个短句直答。根据 kind 执行：
 fact_generalization：考相同具体事实，换语序和切入点，避开只替换一两个词。
@@ -100,7 +101,10 @@ def main():
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--embedding", type=Path)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--round", type=int, default=0)
     args = parser.parse_args()
+    if args.round < 0:
+        parser.error("generalization supplement rounds start at one")
     expected_weights = WEIGHTS_SHA256 if args.stage == "generate" else REVIEWER_SHA256
     weights = file_info(args.weights)
     if weights["sha256"] != expected_weights:
@@ -111,21 +115,30 @@ def main():
     frozen = frozen_manifest(dataset, tokenizer, settings["max_seq_len"])
     train, val, test = (list(records(dataset / f"{split}.jsonl")) for split in ("train", "val", "test"))
     train_by_id = {row["id"]: row for row in train}
-    work = args.work
+    rounds = [args.work, *(args.work / f"supplement-{n:03}" for n in range(1, args.round + 1))]
+    work = rounds[-1]
     work.mkdir(parents=True, exist_ok=True)
+    previous = read_json(rounds[-2] / "coverage.json") if args.round else None
+    prior = list(records(verified_path(previous["selection"]))) if previous else []
     profile = work / f"{args.stage}-identity.json"
     binding = {"weights": weights, "dataset_content_id": frozen["content_id"],
                "model": MODEL if args.stage == "generate" else REVIEWER}
+    if previous:
+        if previous["dataset_content_id"] != frozen["content_id"]:
+            raise ValueError("generalization supplement belongs to a different frozen corpus")
+        binding["previous_selection"] = previous["selection"]
     if profile.exists() and read_json(profile) != binding:
         raise ValueError("generalization model/corpus identity changed")
     write_json(profile, binding)
     prompts = {}
-    rng = random.Random(42)
-    for kind in GENERALIZATION_QUOTAS:
+    counts = Counter(row["topic_category"] for row in prior)
+    rng = random.Random(42 + args.round)
+    for kind, target in GENERALIZATION_QUOTAS.items():
+        count = 180 if not args.round else 3 * (target - counts[kind])
         category = "基础世界知识" if kind == "fact_generalization" else "简单指令理解"
         pool = [r for r in train if len(r["messages"]) == 2 and r["topic_category"] == category]
         if kind == "unseen_knowledge":
-            anchors = [None] * 180
+            anchors = [None] * count
         else:
             rng.shuffle(pool)
             field = "question_family" if kind == "expression_generalization" else "fact_family"
@@ -133,12 +146,14 @@ def main():
             for row in pool:
                 distinct.setdefault(row[field], row)
             preferred = {row["id"] for row in distinct.values()}
-            anchors = [*distinct.values(), *(row for row in pool if row["id"] not in preferred)][:180]
+            used = {row.get("anchor_id") for row in prior if row["topic_category"] == kind}
+            ranked = [*distinct.values(), *(row for row in pool if row["id"] not in preferred)]
+            anchors = sorted(ranked, key=lambda row: row["id"] in used)[:count]
         for index, anchor in enumerate(anchors):
-            key = f"{kind}-{index:03}"
+            key = f"{kind}-r{args.round:03}-{index:03}" if args.round else f"{kind}-{index:03}"
             prompts[key] = {"id": key, "kind": kind, **(
                 {"anchor_id": anchor["id"], "anchor": anchor["messages"]} if anchor else
-                {"topic": TOPICS[index % len(TOPICS)], "angle": index // len(TOPICS) + 1})}
+                {"topic": TOPICS[index % len(TOPICS)], "angle": index // len(TOPICS) + 1 + args.round * 10})}
     generated = work / "generated.json"
     if args.stage == "generate":
         rows = groups(work / "generation", list(prompts.values()), TEACH,
@@ -150,7 +165,7 @@ def main():
     history = historical_admission_tasks()
     reference = [{"prompt": row["messages"][turn]["content"],
                   "reference": row["messages"][turn + 1]["content"]}
-                 for row in (*train, *val, *test) for turn in range(0, len(row["messages"]), 2)] + history
+                 for row in (*train, *val, *test, *prior) for turn in range(0, len(row["messages"]), 2)] + history
     cases, raw = {}, []
     for row in read_json(generated):
         prompt = prompts[row["id"]]
@@ -183,7 +198,7 @@ def main():
 
     review_artifacts = {item["id"]: str(path.resolve()) for path in (work / "review").glob("[0-9][0-9][0-9][0-9].json")
                         for item in read_json(path)["rows"]}
-    historical_flags = {b for a, b in check_overlap([*train, *val, *test, *cases.values()], history)
+    historical_flags = {b for a, b in check_overlap([*train, *val, *test, *prior, *cases.values()], history)
                         if a.startswith("historical:") or a not in cases}
     edges = {}
     for a, b in check_overlap(list(cases.values()), []):
@@ -191,7 +206,7 @@ def main():
         edges.setdefault(b, set()).add(a)
     train_facts = {normalized(row["fact_family"]) for row in train}
     train_questions = {normalized(row["question_family"]) for row in train}
-    selected, counts = {}, Counter()
+    selected = {row["id"]: row for row in prior}
     for verdict in reviewed:
         case = cases[verdict["id"]]
         key, kind = case["id"], case["topic_category"]
@@ -207,16 +222,19 @@ def main():
                                      (*CHECKS, "family_membership", "anchor_relationship")}}
         selected[key] = case
         counts[kind] += 1
-    write_json(work / "coverage.json", {"generated": len(raw), "reviewed": len(reviewed), "selected": dict(counts)})
-    if counts != GENERALIZATION_QUOTAS:
-        raise ValueError(f"generalization review left subsets below quota: {dict(counts)}")
     output = work / "reviewed.jsonl"
     if not output.exists():
         write_rows(output, selected.values())
     elif list(records(output)) != list(selected.values()):
         raise ValueError("generalization selection changed")
-    evidence = [generated, profile, work / "generate-identity.json",
-                *sorted((work / "generation").glob("*.json")), *sorted((work / "review").glob("*.json"))]
+    write_json(work / "coverage.json", {"generated": len(raw), "reviewed": len(reviewed), "selected": dict(counts),
+                                        "dataset_content_id": frozen["content_id"], "selection": file_reference(output)})
+    if counts != GENERALIZATION_QUOTAS:
+        print(f"Open generalization quotas after round {args.round}: {dict(counts)}", flush=True)
+        raise SystemExit(42)
+    evidence = [path for directory in rounds for path in
+                (directory / "generated.json", directory / "review-identity.json", directory / "generate-identity.json",
+                 *sorted((directory / "generation").glob("*.json")), *sorted((directory / "review").glob("*.json")))]
     freeze_generalization(output, dataset.with_name("generalization"), dataset, frozen, evidence)
 
 

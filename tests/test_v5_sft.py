@@ -437,3 +437,77 @@ def test_candidate_review_verifies_grounding_of_tentative_pass(tmp_path, monkeyp
         assert decisions[0]["accept"] is (grounding_issue == "none")
         assert decisions[0]["message_sha256"] == row["message_sha256"]
     assert audit.audit_group(tmp_path, 0, [row], 0, "fixture-reviewer") == decisions
+
+
+def test_supplement_targets_quota_cells_without_modifying_previous_round(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from minillm.assessment_io import read_json
+    from minillm.training_manifest import write_json
+    from minillm.v5_sft_provenance import reference
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from audit_v5_sft_local import plan_supplement
+
+    source = tmp_path / "selection-status.json"
+    cell = "日常生活对话|single"
+    status = {"unfilled": {"train": {}, "val": {}, "test": {cell: 55}},
+              "strata": {"test": {cell: {"selected": 100, "candidates": 255}}}}
+    write_json(source, status)
+    plan_supplement(tmp_path, 1)
+    plan_file = tmp_path / "supplement-001" / "plan.json"
+    plan = read_json(plan_file)
+    assert plan["selection"] == reference(source)
+    assert len({b["id"] for b in plan["batches"]}) == len(plan["batches"])
+    assert sum(batch["count"] for batch in plan["batches"]) > 55
+    assert all(batch["split"] == "test" and batch["topic_category"] == "日常生活对话"
+               and not batch["multiturn"] and batch["count"] % 5 == 0 for batch in plan["batches"])
+    plan_supplement(tmp_path, 1)
+    assert read_json(plan_file) == plan
+    status["unfilled"]["test"][cell] += 1
+    write_json(source, status)
+    with pytest.raises(ValueError, match="bound to another quota report"):
+        plan_supplement(tmp_path, 1)
+
+
+def test_combined_collection_reuses_evidence_and_rejects_duplicate_ids(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from minillm.assessment_io import read_json, records
+    from minillm.corpus_utils import file_info
+    from minillm.training_manifest import write_json
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from audit_v5_sft_local import combined_collection
+
+    def write_collection(directory, key, tokens):
+        directory = directory / "collected"
+        directory.mkdir(parents=True)
+        path = directory / "candidates.jsonl"
+        write_rows(path, [{"id": key, "split": "test"}])
+        write_json(directory / "manifest.json", {"candidates": file_info(path),
+                                                 "new_usage": {"prompt_tokens": tokens}})
+
+    initial, extra, output = (tmp_path / name for name in ("initial", "extra", "admission"))
+    write_collection(initial, "candidate-1", 8)
+    write_collection(extra, "candidate-2", 12)
+    combined = combined_collection(output, [initial, extra])
+    assert [r["id"] for r in records(combined)] == ["candidate-1", "candidate-2"]
+    assert read_json(combined.with_name("manifest.json"))["new_usage"] == {"prompt_tokens": 20}
+    assert combined_collection(output, [initial, extra]) == combined
+
+    duplicate = tmp_path / "duplicate"
+    write_collection(duplicate, "candidate-1", 3)
+    with pytest.raises(ValueError, match="duplicate candidate"):
+        combined_collection(tmp_path / "invalid", [initial, duplicate])
+
+
+def test_history_only_screen_does_not_index_candidate_questions():
+    history = [{"id": "old", "prompt": "下雨天外出应该带什么？"}]
+    rows = [example("a", history[0]["prompt"], "带一把雨伞。"),
+            example("b", history[0]["prompt"], "可以带雨伞。")]
+    full = check_overlap(rows, history)
+    assert ["a", "b"] in full
+    assert check_overlap(rows, history, historical_only=True) == [
+        match for match in full if match[0].startswith("historical:")
+    ]

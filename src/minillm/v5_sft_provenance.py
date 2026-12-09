@@ -114,6 +114,8 @@ def replay_batch(manifest_path, *, verified_weights=None):
                 or spec not in profile["batch_plan"]
                 or weight_ref["file"] != profile["weights"]):
             raise ValueError("local profile/model evidence differs")
+        if len(originals) * 5 != spec["count"]:
+            raise ValueError("local batch does not cover its planned units")
         attempts = manifest["attempts"]
         for unit, original in enumerate(originals):
             saved = read_json(original)
@@ -128,6 +130,8 @@ def replay_batch(manifest_path, *, verified_weights=None):
                         or generation["batch"] != key or generation["unit"] != unit
                         or row["message_sha256"] != identity(row["messages"])):
                     raise ValueError("local original candidate metadata differs")
+                if "multiturn" in spec and (len(row["messages"]) > 2) != spec["multiturn"]:
+                    raise ValueError("supplemental candidate turn count differs from its batch plan")
                 fields = ("q", "a", "q2", "a2")[:len(row["messages"])]
                 messages = [m["content"] for m in row["messages"]]
                 responses = [read_json(verified_path(ref)) for ref in attempts[expected_id]]

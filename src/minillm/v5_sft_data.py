@@ -106,7 +106,7 @@ def historical_admission_tasks():
                       for p, _ in probes)]
 
 
-def check_overlap(rows, historical):
+def check_overlap(rows, historical, *, historical_only=False):
     """Exhaustive exact/Jaccard checks of normalized question text via an inverted index."""
     grams_by_key, postings, normalized_keys, flags = {}, defaultdict(set), {}, []
     questions = [(f"historical:{row['id']}", row["prompt"]) for row in historical]
@@ -114,6 +114,7 @@ def check_overlap(rows, historical):
                      for row in historical if row["id"].endswith("-cloze") and row.get("reference"))
     questions.extend((row["id"], m["content"]) for row in rows for m in row["messages"] if m["role"] == "user")
     for i, (key, text) in enumerate(questions):
+        is_historical = key.startswith("historical:")
         clean = normalized(text)
         grams = {clean[j:j+3] for j in range(len(clean)-2)}
         matches = set(normalized_keys.get(clean, ()))
@@ -123,8 +124,10 @@ def check_overlap(rows, historical):
                 matches.add(j)
         for j in sorted(matches):
             other = questions[j][0]
-            if not key.startswith("historical:"):
+            if not is_historical:
                 flags.append([other, key])
+        if historical_only and not is_historical:
+            continue
         for gram in grams:
             postings[gram].add(i)
         grams_by_key[i] = grams

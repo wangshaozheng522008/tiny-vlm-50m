@@ -6,16 +6,17 @@ import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 from pathlib import Path
 
-from generate_v5_sft_local import TEXT, UNITS_PER_BATCH, WEIGHTS_SHA256, inference, table, until_valid
+from generate_v5_sft_local import TEXT, UNIT_SIZE, WEIGHTS_SHA256, inference, table, until_valid
 from minillm.assessment_io import read_json, records, report_directory
 from minillm.corpus_utils import file_info, identity, verify_file
 from minillm.training_manifest import write_json
 from minillm.v5_sft_data import (CHECKS, CONFIG, FAMILIES, QUOTAS, ROOT, check_overlap, freeze,
                                 historical_admission_tasks, normalized, write_rows)
 from minillm.v5_sft_experiment import base_assets
-from minillm.v5_sft_provenance import reference, replay_batch, verify_candidates
+from minillm.v5_sft_provenance import reference, replay_batch, verified_path, verify_candidates
 
 REVIEWER = "unsloth/Qwen3.5-4B-GGUF:Q4_K_M@e87f176479d0855a907a41277aca2f8ee7a09523"
 REVIEWER_SHA256 = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
@@ -45,9 +46,39 @@ PAIR_SYSTEM = """盲审同一中文用户提问下两个模型的回答。参考
 SIMILARITY_SYSTEM = """检查两条中文问题是否是同一件事的改写或询问同一具体事实。如果只共享宽泛主题，实际请求、
 事实、对象或所需条件有实质区别，就不是同一问题。判断时核对问法、参考答案、核心事实；共用答案本身不算重复。逐对返回判断和理由。"""
 BGE = "https://huggingface.co/BAAI/bge-small-zh-v1.5/tree/7999e1d3359715c523056ef9478215996d62a620"
+SUPPLEMENT_TOPICS = {
+    "train": (
+        ("搬家打包分工", "室友临时换班", "同事共享工作台", "村集市摊位协作"),
+        ("树皮与年轮", "汛期与河道", "贝类生长", "灌溉和农具"),
+        ("木材吸湿", "布料磨损", "临时通风", "盛水容器原理"),
+        ("把邻里口头安排改成便条", "从种植说明取出两项条件", "改写共享物品通知"),
+        ("不了解楼内设备状态", "缺少材料的修补问题", "缺少日期的旧活动消息"),
+    ),
+    "val": (
+        ("洗衣店取件", "楼道施工协调", "窗帘到货交接", "社区食堂帮忙"),
+        ("果树授粉", "古道运输工具", "竹类生长", "昆虫展翅"),
+        ("透气织物", "柔软和回弹", "低温使胶料变硬"),
+        ("将手工课约定改写成口头通知", "从报名条件中提取限制"),
+        ("没有营业告示的小摊", "缺少尺寸的窗帘安装"),
+    ),
+    "test": (
+        ("手工课借工具与归还", "展览换座和寄存", "琴房预约与共用", "手作材料互换"),
+        ("陶器成形", "沙丘移动", "传统制纸", "松果开合"),
+        ("斜面滚落", "乐器共鸣", "干湿和防滑"),
+        ("归纳排练变更", "按条件改写入场提示"),
+        ("缺少标牌的电池兼容性", "没有来源的展期变化"),
+    ),
+}
 
 
-def collect(generation, previous, work):
+def collection_manifests(work):
+    profile = read_json(work / "generation/generation-profile.json")
+    paths = [work / "original-manifests" / f"{b['id']}.json" for b in profile["batch_plan"]]
+    receipt = read_json(work / "collected/manifest.json")
+    return paths + [verified_path(ref) for ref in receipt["supplemental_manifests"]]
+
+
+def collect(generation, previous, work, *, supplemental=False):
     output = work / "collected"
     profile_path = generation / "generation-profile.json"
     profile = read_json(profile_path)
@@ -72,7 +103,7 @@ def collect(generation, previous, work):
     gathered, units = [], []
     for batch, manifest in zip(profile["batch_plan"], manifest_paths, strict=True):
         originals = [reference(generation / batch["id"] / f"{unit:02}.json")
-                     for unit in range(UNITS_PER_BATCH)]
+                     for unit in range(batch["count"] // UNIT_SIZE)]
         units.extend(originals)
         attempts = {}
         for original in originals:
@@ -96,15 +127,16 @@ def collect(generation, previous, work):
         usage.update({key: raw["usage"][key] for key in ("prompt_tokens", "completion_tokens")})
         usage["requests_with_usage"] += 1
     prior = []
-    for path in sorted(previous.glob("*/manifest.json")):
+    offline = [] if supplemental else sorted(previous.glob("*/manifest.json"))
+    for path in offline:
         if read_json(path)["schema_version"] == 2:
             _, candidates = replay_batch(path)
             if list(records(path.parent / "candidates.jsonl")) != candidates:
                 raise ValueError(f"{path}: offline import differs from its source")
             prior.append(reference(path))
             gathered.extend(candidates)
-    if len(gathered) < 8000 or len({r["id"] for r in gathered}) != len(gathered):
-        raise ValueError(f"expected at least 8000 uniquely identified candidates, found {len(gathered)}")
+    if len(gathered) < (1 if supplemental else 8000) or len({r["id"] for r in gathered}) != len(gathered):
+        raise ValueError(f"insufficient or duplicate candidates in {work}: {len(gathered)}")
     with report_directory(output) as staged:
         write_rows(staged / "candidates.jsonl", gathered)
         write_json(staged / "manifest.json", {"generation": file_info(generation / "generation-profile.json"),
@@ -399,21 +431,109 @@ def pick(rows, decisions, lexical, semantic):
     return selected, remaining
 
 
-def publish(work, raw, rows, decisions, semantic, frozen):
+def supplement_dir(work, number):
+    return work / f"supplement-{number:03}"
+
+
+def admission_dir(work, number):
+    return supplement_dir(work, number) / "admission" if number else work
+
+
+def combined_collection(work, sources):
+    """Keep original candidate and review checkpoints immutable across supplement rounds."""
+    output = work / "collected"
+    manifests = [source / "collected/manifest.json" for source in sources]
+    binding = [reference(path) for path in manifests]
+    if output.exists():
+        receipt = read_json(output / "manifest.json")
+        if receipt["collections"] != binding:
+            raise ValueError("supplemental collection sources changed")
+        verify_file(output / "candidates.jsonl", receipt["candidates"])
+        return output / "candidates.jsonl"
+
+    rows, usage, ids = [], Counter(), set()
+    for manifest in manifests:
+        receipt = read_json(manifest)
+        raw = manifest.with_name("candidates.jsonl")
+        verify_file(raw, receipt["candidates"])
+        usage.update(receipt["new_usage"])
+        for row in records(raw):
+            if row["id"] in ids:
+                raise ValueError(f"duplicate candidate in supplemental collection: {row['id']}")
+            ids.add(row["id"])
+            rows.append(row)
+    with report_directory(output) as staged:
+        write_rows(staged / "candidates.jsonl", rows)
+        write_json(staged / "manifest.json", {"collections": binding, "rows": len(rows),
+                   "counts": dict(Counter(row["split"] for row in rows)), "new_usage": dict(usage),
+                   "external_api_calls": 0, "candidates": file_info(staged / "candidates.jsonl")})
+    return output / "candidates.jsonl"
+
+
+def plan_supplement(work, number):
+    previous = admission_dir(work, number - 1) / "selection-status.json"
+    status = read_json(previous)
+    destination = supplement_dir(work, number) / "plan.json"
+    binding = reference(previous)
+    if destination.exists():
+        if read_json(destination)["selection"] != binding:
+            raise ValueError("supplement plan is bound to another quota report")
+        return
+
+    topics = {split: dict(zip(QUOTAS[split], groups, strict=True))
+              for split, groups in SUPPLEMENT_TOPICS.items()}
+    angles = ("不同人物、地点和具体动作", "不同对象或限制条件", "鲜少覆盖的实际场景",
+              "同一主题中不同的稳定事实", "从具体用途或例外切入")
+    batches = []
+    for split, missing in status["unfilled"].items():
+        for cell, deficit in missing.items():
+            category, turns = cell.rsplit("|", 1)
+            observed = status["strata"][split][cell]
+            rate = observed["selected"] / observed["candidates"] if observed["candidates"] else .5
+            # Include headroom for model rejections and further deduplication.
+            count = UNIT_SIZE * math.ceil(1.2 * deficit / max(.15, rate) / UNIT_SIZE)
+            choices = topics[split][category]
+            for offset in range(0, count, 100):
+                serial = len(batches) + 1
+                topic = choices[(number + serial) % len(choices)]
+                angle = angles[(number + serial) % len(angles)]
+                batches.append({"id": f"supp-{number:03}-{split}-{serial:04}", "split": split,
+                                "topic_category": category, "multiturn": turns == "multi",
+                                "topic": f"{topic}，补充角度：{angle}", "count": min(100, count - offset),
+                                "seed_offset": number * 100_000_000})
+    if not batches:
+        raise ValueError("no open corpus quota to supplement")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    write_json(destination, {"selection": binding, "batches": batches})
+    print({"round": number, "planned_candidates": sum(batch["count"] for batch in batches)}, flush=True)
+
+
+def publish(work, raw, rows, decisions, semantic, frozen, *, sources, calibration):
     history = historical_admission_tasks()
     lexical = check_overlap(rows, history)
     selected, missing = pick(rows, decisions, lexical, semantic)
     audit = {"source_manifest": file_info(raw.parent / "manifest.json"),
-             "review_profile": file_info(work / "review/profile.json"),
+             "review_profiles": [reference(source / "review/profile.json") for source in sources],
              "semantic_audit": file_info(work / "semantic-screen.json"),
              "semantic_pair_review": file_info(work / "semantic-review.json"),
              "human_review": "PENDING", "review_method": "distinct model judgment with archived evidence",
              "candidate_count": len(rows), "reviewed": len(decisions),
              "independent_pass": sum(row["accept"] for row in decisions.values()),
-             "prefreeze_lexical_flags": len(lexical), "selected": len(selected), "unfilled": missing}
+             "prefreeze_lexical_flags": len(lexical), "selected": len(selected), "unfilled": missing,
+             "strata": {split: {} for split in QUOTAS}}
+    for row in rows:
+        turns = "multi" if len(row["messages"]) > 2 else "single"
+        cell = f"{row['topic_category']}|{turns}"
+        count = audit["strata"][row["split"]].setdefault(cell, {"candidates": 0, "selected": 0})
+        count["candidates"] += 1
+        count["selected"] += row["id"] in selected
+    for split, cells in missing.items():
+        for cell in cells:
+            audit["strata"][split].setdefault(cell, {"candidates": 0, "selected": 0})
     write_json(work / "selection-status.json", audit)
     if any(missing.values()):
-        raise ValueError(f"insufficient independently admitted examples; see {work / 'selection-status.json'}")
+        print(f"Open corpus quotas remain; see {work / 'selection-status.json'}", flush=True)
+        return False
     evidence = "independent-model review receipt and lexical/BGE audit in the campaign"
     reviews = []
     for row in rows:
@@ -438,15 +558,14 @@ def publish(work, raw, rows, decisions, semantic, frozen):
         write_rows(path, reviews)
     settings = read_json(CONFIG)
     tokenizer, _, _ = base_assets(settings)
-    evidence_paths = [work / name for name in ("review/profile.json", "review-calibration/result.json",
-                                               "semantic-screen.json", "semantic-review.json")]
-    evidence_paths += sorted((work / "review").glob("*.json"))
+    evidence_paths = [calibration, work / "semantic-screen.json", work / "semantic-review.json"]
+    evidence_paths += [path for source in sources for path in sorted((source / "review").glob("*.json"))]
     evidence_paths += sorted((work / "similarity-review").glob("*.json"))
     freeze(raw, path, frozen, tokenizer, settings["max_seq_len"], inspected=audit,
-           batch_manifests=sorted((work / "original-manifests").glob("*-*.json"))
-           + [Path(ref["path"]) for ref in read_json(raw.parent / "manifest.json")["supplemental_manifests"]],
+           batch_manifests=[path for source in sources for path in collection_manifests(source)],
            review_evidence=evidence_paths)
     write_json(work / "freeze-audit.json", audit)
+    return True
 
 
 def main():
@@ -457,41 +576,60 @@ def main():
     parser.add_argument("--embedding", type=Path, required=True)
     parser.add_argument("--port", type=int, default=18145)
     parser.add_argument("--concurrency", type=int, default=8)
-    parser.add_argument("--stage", choices=("calibrate", "collect", "review", "semantic", "semantic-review", "freeze"), required=True)
+    parser.add_argument("--round", type=int, default=0, help="zero for initial collection, positive for supplements")
+    parser.add_argument("--stage", choices=("calibrate", "collect", "review", "semantic", "semantic-review",
+                                           "freeze", "plan-supplement"), required=True)
     args = parser.parse_args()
+    if args.round < 0 or (args.stage == "plan-supplement" and not args.round):
+        parser.error("supplement rounds start at one")
     if args.stage == "calibrate":
         calibrate_reviewer(args.previous, args.work, args.port, args.concurrency, args.reviewer)
         return
-    raw = collect(args.work / "generation", args.previous, args.work)
+    if args.stage == "plan-supplement":
+        plan_supplement(args.work, args.round)
+        return
+    source = supplement_dir(args.work, args.round) if args.round else args.work
+    raw = collect(source / "generation", args.previous, source, supplemental=bool(args.round))
     if args.stage == "collect":
         return
-    rows = sorted(records(raw), key=lambda row: row["id"])
+    calibration_path = args.work / "review-calibration/result.json"
     if args.stage == "review":
-        historical_hits = {b for a, b in check_overlap(rows, historical_admission_tasks())
-                           if a.startswith("historical:")}
+        rows = sorted(records(raw), key=lambda row: row["id"])
+        historical_hits = {b for _, b in check_overlap(rows, historical_admission_tasks(), historical_only=True)}
         rows = [row for row in rows if row["id"] not in historical_hits]
-        calibration = read_json(args.work / "review-calibration/result.json")
+        calibration = read_json(calibration_path)
         if (calibration["status"] != "READY" or calibration["weights"] != file_info(args.reviewer)
                 or calibration["system_sha256"] != identity([REVIEW_SYSTEM, GROUNDING_SYSTEM])):
             raise ValueError("independent review requires calibrated model and prompt")
-        independent_review(rows, args.work / "review", args.port, args.concurrency, args.reviewer)
+        independent_review(rows, source / "review", args.port, args.concurrency, args.reviewer)
         return
+    sources = [args.work, *(supplement_dir(args.work, n) for n in range(1, args.round + 1))]
+    work = admission_dir(args.work, args.round)
+    if args.round:
+        raw = combined_collection(work, sources)
+    rows = sorted(records(raw), key=lambda row: row["id"])
     if args.stage in ("semantic", "semantic-review"):
         history = historical_admission_tasks()
         if args.stage == "semantic":
-            semantic_screen(rows, history, args.embedding, args.work / "semantic-screen.json")
+            semantic_screen(rows, history, args.embedding, work / "semantic-screen.json")
         else:
-            resolve_similarity(args.work, rows, history, read_json(args.work / "semantic-screen.json"),
+            resolve_similarity(work, rows, history, read_json(work / "semantic-screen.json"),
                                args.port, args.concurrency)
         return
     reviews = {}
-    for path in sorted((args.work / "review").glob("[0-9][0-9][0-9][0-9][0-9].json")):
-        reviews.update({row["candidate"]: {**row, "artifact": str(path.resolve())}
-                        for row in read_json(path)["decisions"]})
+    for source in sources:
+        for path in sorted((source / "review").glob("[0-9][0-9][0-9][0-9][0-9].json")):
+            for row in read_json(path)["decisions"]:
+                candidate = row["candidate"]
+                if candidate in reviews:
+                    raise ValueError(f"duplicate independent review for {candidate}")
+                reviews[candidate] = {**row, "artifact": str(path.resolve())}
     settings = read_json(CONFIG)
-    semantic = read_json(args.work / "semantic-screen.json")
-    semantic["resolved_exclusions"] = read_json(args.work / "semantic-review.json")["unresolved_or_duplicate"]
-    publish(args.work, raw, rows, reviews, semantic, ROOT / settings["dataset"])
+    semantic = read_json(work / "semantic-screen.json")
+    semantic["resolved_exclusions"] = read_json(work / "semantic-review.json")["unresolved_or_duplicate"]
+    if not publish(work, raw, rows, reviews, semantic, ROOT / settings["dataset"],
+                   sources=sources, calibration=calibration_path):
+        raise SystemExit(42)
 
 
 if __name__ == "__main__":
