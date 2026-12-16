@@ -217,9 +217,15 @@ def verify_diagnostic(target, picked, tokenizer, binding, curve, nonfinite):
     manifest = _receipt(target, binding)
     if not {"predictions.jsonl", "result.json"} <= manifest["files"].keys():
         raise ValueError("diagnostic report is incomplete")
-    metrics = diagnostic_metrics(list(records(target / "predictions.jsonl")), picked, tokenizer, curve, nonfinite)
+    predictions = list(records(target / "predictions.jsonl"))
+    metrics = diagnostic_metrics(predictions, picked, tokenizer, curve, nonfinite)
     if metrics["failures"]:
         raise ValueError("formal diagnostic failed: " + "; ".join(metrics["failures"]))
+    result = read_json(target / "result.json")
+    if (result.get("gate") != metrics or result.get("learning_curve") != curve
+            or result.get("generation") != chat_summary(predictions)
+            or result.get("base") != read_json(target.parent / "diagnostic-base-loss.json")):
+        raise ValueError("formal diagnostic failed: result.json differs from replay")
     return manifest
 
 

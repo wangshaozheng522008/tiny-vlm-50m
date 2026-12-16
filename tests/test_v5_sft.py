@@ -254,7 +254,7 @@ def test_test_cache_revalidates_inputs_and_predictions(tmp_path, changed):
         access_test(lock, expected, "best_fp32", cache)
 
 
-@pytest.mark.parametrize("failure", ("loss", "matches", "ends", "roles", "nonfinite"))
+@pytest.mark.parametrize("failure", ("loss", "matches", "ends", "roles", "nonfinite", "result"))
 def test_diagnostic_recomputes_gate_from_raw_generations(tiny_tokenizer, tmp_path, failure):
     from minillm.assessment_io import publish_manifest
     from minillm.tokenizer import USER_ID
