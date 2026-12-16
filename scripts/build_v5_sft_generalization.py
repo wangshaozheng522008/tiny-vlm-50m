@@ -47,14 +47,18 @@ def groups(work, tasks, system, fields, port, *, limit, model, weights):
     def run(group):
         index, items = group
         path = work / f"{index:04}.json"
+        expected_ids = [item["id"] for item in items]
         if path.exists():
-            return read_json(path)["rows"]
+            saved = read_json(path)
+            if saved["model"] != model or [row["id"] for row in saved["rows"]] != expected_ids:
+                raise ValueError(f"{path}: cached model or item coverage differs")
+            return saved["rows"]
 
-        def parse(receipt):
+        def parse(receipt, ids=expected_ids):
             if receipt["model"] != binding["weights_path"]:
                 raise ValueError("loopback response came from a different model")
             rows = json.loads(receipt["content"])["rows"]
-            if [row["id"] for row in rows] != [item["id"] for item in items]:
+            if [row["id"] for row in rows] != ids:
                 raise ValueError("changed item order/coverage")
             return rows
 
@@ -62,6 +66,19 @@ def groups(work, tasks, system, fields, port, *, limit, model, weights):
             port, system, json.dumps(items, ensure_ascii=False), table({"id": TEXT, **fields}, len(items)),
             seed=79000 + index * 10 + attempt, limit=limit, temperature=.45),
             parse)
+        if rows is None and model == REVIEWER:
+            # Retry only failed batches. Constrain the identifier, leaving every judgment to the reviewer.
+            rows = []
+            for position, item in enumerate(items):
+                single = path.with_suffix(f".item-{position}.json")
+                schema = table({"id": {"type": "string", "enum": [item["id"]]}, **fields}, 1)
+                result = until_valid(single, single, lambda attempt: inference(
+                    port, system, json.dumps([item], ensure_ascii=False), schema,
+                    seed=190000 + index * 20 + position * 4 + attempt, limit=limit, temperature=.45),
+                    lambda receipt: parse(receipt, [item["id"]]))
+                if result is None:
+                    raise ValueError(f"{single}: reviewer did not return a valid item")
+                rows.extend(result)
         if rows is not None:
             rows = [{**row, **({"message_sha256": task["message_sha256"]} if "message_sha256" in task else {})}
                     for row, task in zip(rows, items, strict=True)]

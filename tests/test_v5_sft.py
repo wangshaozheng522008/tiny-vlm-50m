@@ -511,3 +511,42 @@ def test_history_only_screen_does_not_index_candidate_questions():
     assert check_overlap(rows, history, historical_only=True) == [
         match for match in full if match[0].startswith("historical:")
     ]
+
+
+def test_reviewer_retries_lost_leading_zero_without_relabeling(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import build_v5_sft_generalization as review
+
+    tasks = [{"id": f"item-0010-{i}"} for i in range(3)]
+    weights = tmp_path / "reviewer.gguf"
+    singles = []
+
+    def infer(port, system, prompt, schema, **kwargs):
+        items = json.loads(prompt)
+        if len(items) == 1:
+            singles.append(items[0]["id"])
+            assert schema["properties"]["rows"]["items"]["properties"]["id"]["enum"] == [items[0]["id"]]
+        else:
+            items = [{"id": item["id"].replace("0010", "010")} for item in items]
+        return {"model": str(weights), "content": json.dumps({"rows": [
+            {**item, "reason": "reviewed"} for item in items]})}
+
+    monkeypatch.setattr(review, "inference", infer)
+
+    def run():
+        return review.groups(tmp_path, tasks, "test", {"reason": review.TEXT}, 0,
+                             limit=700, model=review.REVIEWER, weights=weights)
+
+    rows = run()
+    assert [row["id"] for row in rows] == [item["id"] for item in tasks]
+    assert run() == rows
+    assert singles == [item["id"] for item in tasks]
+    path = tmp_path / "0000.json"
+    cached = json.loads(path.read_text())
+    cached["rows"][0]["id"] = "item-010-0"
+    path.write_text(json.dumps(cached))
+    with pytest.raises(ValueError, match="cached model or item coverage"):
+        run()
