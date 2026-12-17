@@ -5,6 +5,7 @@ import json
 import math
 import random
 import time
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -84,7 +85,7 @@ def restore(out, binding, model, optimizer, plan, cfg):
     if state["binding"] != binding:
         raise ValueError("checkpoint binding mismatch")
     history = state["history"]
-    if receipt["step"] != len(history):
+    if not history or receipt["step"] != len(history):
         raise ValueError("checkpoint step differs")
     check_progress(history, plan, cfg)
     model.load_state_dict(state["model"])
@@ -95,6 +96,8 @@ def restore(out, binding, model, optimizer, plan, cfg):
         raise ValueError("AdamW step mismatch")
     if optimizer.param_groups[0]["lr"] != history[-1]["lr"]:
         raise ValueError("checkpoint learning rate differs")
+    if not all(torch.isfinite(t).all() for t in state["model"].values()):
+        raise ValueError("nonfinite checkpoint")
     set_rng_state(state["rng"])
     return history
 
@@ -123,10 +126,32 @@ def train(cfg, base, data, plan, out, binding, *, diagnostic, stage=None):
         binding, config=file_info(CONFIG), plan=identity(plan), diagnostic=diagnostic
     )
     history = []
+    # A complete stage can be durable before latest.json. Promote its exact state,
+    # including AdamW and RNG, without repeating the optimizer update.
+    pending = out / "pending.json"
+    if stage and pending.exists():
+        from .v5_sft_evaluation import _receipt
+
+        item = read_json(pending)
+        node = out / ("stage-" + str(item["stage"]))
+        receipt = item["receipt"]
+        if node.exists():
+            manifest = _receipt(
+                node, dict(binding=binding, stage=item["stage"], step=receipt["step"])
+            )
+            if manifest["files"]["state.pt"] != receipt["file"]:
+                raise ValueError("pending stage state differs")
+            latest = out / "latest.json"
+            if not latest.exists() or read_json(latest)["step"] < receipt["step"]:
+                publish(latest, receipt)
+        pending.unlink()
     if (out / "latest.json").exists():
         history = restore(out, binding, model, optimizer, plan, cfg)
     seen = check_progress(history, plan, cfg)
-    torch.cuda.reset_peak_memory_stats()
+    if DEVICE.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    if not history and (out / "complete.json").exists():
+        raise ValueError("completion without checkpoint")
     if stage and not history:
         initial = out / "initial.pt"
         atomic_torch_save(
@@ -141,6 +166,8 @@ def train(cfg, base, data, plan, out, binding, *, diagnostic, stage=None):
         )
         stage(0, model, history, initial, binding)
     for i in range(len(history), steps):
+        if shutil.disk_usage(out).free < 4_000_000_000:
+            raise OSError("insufficient free space for checkpoints")
         start = time.monotonic()
         lr = rate(cfg, i, steps)
         optimizer.param_groups[0]["lr"] = lr
@@ -176,10 +203,17 @@ def train(cfg, base, data, plan, out, binding, *, diagnostic, stage=None):
                 lr=lr,
                 seconds=elapsed,
                 tokens_per_second=result.tokens / elapsed,
-                peak_bytes=torch.cuda.max_memory_allocated(),
+                peak_bytes=torch.cuda.max_memory_allocated()
+                if DEVICE.type == "cuda"
+                else 0,
             )
         )
         milestone = seen // cfg["stage_tokens"] > previous // cfg["stage_tokens"]
+        if (i + 1) % 10 == 0:
+            publish(
+                out / "monitor.json",
+                dict(history[-1], free_bytes=shutil.disk_usage(out).free),
+            )
         if (i + 1) % cfg["save_every"] == 0 or milestone or i + 1 == steps:
             slot = (
                 1 - read_json(out / "latest.json")["slot"]
@@ -199,8 +233,12 @@ def train(cfg, base, data, plan, out, binding, *, diagnostic, stage=None):
             )
             receipt = dict(name=path.name, file=file_info(path), slot=slot, step=i + 1)
             if stage and milestone:
+                publish(
+                    pending, dict(stage=seen // cfg["stage_tokens"], receipt=receipt)
+                )
                 stage(seen // cfg["stage_tokens"], model, history, path, binding)
             publish(out / "latest.json", receipt)
+            pending.unlink(missing_ok=True)
             publish(out / "history.json", history)
             print(history[-1], flush=True)
             if diagnostic:
@@ -220,6 +258,16 @@ def train(cfg, base, data, plan, out, binding, *, diagnostic, stage=None):
             training_seconds=sum(r["seconds"] for r in history),
             peak_bytes=max(r["peak_bytes"] for r in history),
         ),
+    )
+
+
+def campaign_settings():
+    cfg = read_json(CONFIG)
+    return dict(
+        cfg,
+        out="runs/v5-auto-100m",
+        report="reports/v5-auto-100m",
+        dataset="artifacts/v5-auto-100m",
     )
 
 

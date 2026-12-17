@@ -1,95 +1,56 @@
-# MiniLLM-87M 中文继续预训练实验记录
+# MiniLLM-87M 中文继续预训练
 
-**BLOCKED · 正式新增 0 / 100,000,000 个有效监督 Token。** 目前模型仍是 PR #21 Base，历史累计 20,001,696。此次没有生成新的训练集 Content ID、正式阶段模型或选模结果。短程训练独立于正式预算。
+**2026-12-17 · RUNNING · Improved using Qwen**。本次在 PR #23 的原分支执行。启动时正式新增 0，历史累计 20,001,696。运行中的实际消费以本地 `runs/v5-auto-100m/latest.json` 所指状态和 `history.json` 为准。历史诊断结果见 [首次库存与预检](v5-language-pretrain-initial.md)。新流程取消人工门禁，人工评分 NOT_REQUIRED。
 
-## 来源与候选筛查
+## 数据及许可范围
 
-基线提交为 `d97f999fc5a81b96037b068b6bf43737afa19386`。[原审批](../configs/corpus_v5_source-approval.json)和[许可记录](../configs/corpus_v5_sources.review.json)绑定了旧的 V5 10M 内部研究版本。只筛查其中五个中文 20261101 快照，包含 Wikipedia、Wikibooks、Wikiversity、Wikivoyage（CC BY-SA 4.0）及 Wikinews（CC BY 2.5）。保留署名、适用的相同方式共享等原义务。100M 用途确认仍待补齐。未将英文库、中文维基文库、历史 MiniMind 混合库、SFT 数据或合成文本作为新增训练来源。
+限定本地、非商业、非军事的语言建模研究。没有发布改编语料或模型权重。[独立来源清单](../configs/v5-pretrain-sources.json)包含数据地址、版本、文件长度、SHA256、文件观测时间、原文地址和排除记录。外部下载时间用本机下载文件最后写入的 UTC 时间记录。已有 Wikimedia 文件保留原提取清单和时间，不推断原 XML 的精确下载时刻。许可原文保存在清单指定的本地路径，冻结时核对摘要。
 
-[资产摘要](v5-language-pretrain-assets.json)列出原始文件 SHA256、各类候选计数和本地运行证据。这里的原始编码量为清洗后入池文本逐文档追加 EOS 的实际编码长度，未对被拒原文估算 Token。每文档第一个位置只作上下文，其余位置各提供一个监督目标。候选数未扣除后续复审淘汰，未分配给正式 Train、Val 或 Test。
+| 来源 | 准入范围与义务 |
+|---|---|
+| [中文维基百科](https://zh.wikipedia.org/)和[维基导游](https://zh.wikivoyage.org/) 20261101 | [Wikimedia 条款](https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use)及 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/legalcode)。只处理文本，保留贡献者修订号和永久链接格式。改动包括提取、简化字转换、规范化及选段，保留署名与相同方式共享义务。 |
+| [OpenCSG SmolTalk 中文版](https://huggingface.co/datasets/opencsg/smoltalk-chinese/tree/5edf5d0d7b06794755cf78b274a150a4efe1c9d4) | 选用 Magpie 生成的日常、建议、信息问答、规划及备用创意问答分片。[数据卡](https://huggingface.co/datasets/opencsg/smoltalk-chinese)同时指向社区协议及 Apache 2.0。保留协议，商业用途不在本次范围。核对逐行生成模型，只接受 [Qwen2.5-72B](https://huggingface.co/Qwen/Qwen2.5-72B-Instruct/blob/main/LICENSE) 和 [DeepSeek-V2.5](https://github.com/deepseek-ai/DeepSeek-V2/blob/main/LICENSE-MODEL)。执行上游用途限制，全部计入合成预算。 |
 
-全量扫描 1,598,208 行。按首个排除原因计，过短或汉字不足 789,150，片段 483,086，噪声 193,088，重复段落 82,009，低信息 5,805。历史来源行排除 19,322，历史精确及近似重复分别 346、14，新增内部精确及近似重复分别 3、24。问题或长答案命中 0，短答案单独命中 18,510（非互斥观察项）。
+检查了 Hugging Face、ModelScope 和 Wikimedia 的候选。排除 Qwen2-72B 生成的旧版 Magpie 中文集，因[上游模型条款](https://huggingface.co/Qwen/Qwen2-72B-Instruct/blob/main/LICENSE)限制训练其他模型。排除无法核清原网页用途的 FineWeb 混合库、许可缺失的 COIG-CQIA、来源不明的农林问答、角色冒充及高风险建议样本。当前规则只核验支持的来源和固定许可版本，不能保证网页贡献者未引用第三方内容，也不自动授权商用或分发。
 
-入池 25,361 篇，编码 11,328,130 Token，减去每篇首位置后为 11,302,769 个目标。早期语料 364,872 篇独立历史索引另命中 1 篇近似重复，扣除 163 个目标后剩 11,302,606。以下为审核前的分类结果。
+## 数据与证据
 
-| 类别 | 全池候选目标 | 占比 | Train 候选 | Train 缺口 |
-|---|---:|---:|---:|---:|
-| 百科 | 9,834,938 | 87.01% | 9,651,052 | 30,348,948 |
-| 通用 | 1,161,905 | 10.28% | 1,141,384 | 28,858,616 |
-| 生活 | 302,433 | 2.68% | 302,433 | 19,697,567 |
-| 对话 | 3,330 | 0.03% | 3,330 | 9,996,670 |
+1. 读取来源注册表，校验输入、版本、许可文件与关键条款。支持逐行 JSONL、JSON 数组、TXT 段落、Parquet 行组以及 gzip、xz、bz2、zstd。分片下载续传到独立临时文件。SQLite 同一事务提交文档、去重索引、统计及已处理行数。恢复时从逻辑行号续读，压缩文件可能重解码前缀。
+2. NFKC、HTML 清理和 OpenCC 转换后按类型过滤。保留完整段落，区分 12 字符对话与 110 字符正文。过滤广告、乱码、疑似手机号和邮箱、高风险内容、重复段落及明显低信息文本。候选类别结合来源、角色交替、主题密度、首段与叙述结构。对生活类百科再检查正文集中度，剔除人物传记和日期列表等误标。无法可靠支持的候选不入选。
+3. 复核 MiniMind、旧 Pilot、V4 和 V5 的哈希、原始来源行与 391,578 个独立历史索引条目。文档精确去重及五字符片段 bottom-k 草图近似去重。历史 300 题、97 条探针及 PR #22 验证、测试和泛化文本只用于筛查。拒绝完整问题或长答案命中，短答案自然出现单独计数。该检查不能穷尽语义改写。
+4. 本地 [Qwen3-4B Q4_K_M](https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/bc640142c66e1fdd12af0bd68f40445458f3869b) 首轮校准 8/8。每个来源分片与类别组合按 Token 长度排序、分层随机抽取 200 条，不足则全检。长文审查首中尾节选，保存实际提示词、原始模型输出、原因代码、模型与样本摘要。合成问答额外检查相关性、事实与套话。低于 90% 自动剔除失败项、收紧过滤再审，未通过的批次不入池。抽样不等于逐条事实核验。审核模型与部分生成模型同属 Qwen 家族，可能共享偏差。
+5. 冻结重放抽检、污染筛查、历史文件及文档签名。先按固定哈希顺序隔离独立 Val、Test，再分配 Train。每个文档只属于一个切分。采用现有 Tokenizer 重编码，目标配比分别为 40%、30%、20%、10%。Train 100M、Val 和 Test 各 1M。合成目标总上限为 20M，其中 Train 上限 19.6M。切分末文档可截断，保留真实目标。每篇首位置无损失，长文相邻窗口仅共享上下文，无跨文档、padding 或重复目标。原文 Token 指入选整篇追加 EOS 的编码长度，区别于实际存储、监督、重复和累计消费。
 
-Train 候选合计 11,098,199，缺口至少 88,901,801。Val、Test 候选分别为 101,064 和 103,343，均缺生活和对话类。正式训练、重复消费和 padding 均为 0。完整历史交叉核查后执行 freeze，实测因新用途审批及独立质量复审缺失而退出。
+## 训练与验收
 
-按行读取并在 SQLite 事务内同步保存字节游标、去重索引和候选。NFKC、HTML 实体解码和标签清理后，用 OpenCC 转简体，汉字比例至少 62%，排除乱码、广告、模板、重复段落、低信息和不完整尾句。语言检查为字符规则，不能保证全部文档为自然现代汉语。
+86,528,640 参数、24,576 词表。核对 PR #21 20M FP32、Tokenizer 与配置，模型 SHA256 为 `b5df228811485fe3cefa6fe1e910e70c7d836861f03479d4c7fad921ff656859`。沿用 [T1200 配置](../configs/pilot-v5-language-pretrain-100m-t1200.json)，新目录由 campaign_settings 指定。历史 GPU 诊断之外，新长度分布另做 100 步短程验证。正式任务回到 Base，重新初始化 AdamW。序列上限 1024，微批 1，累积 8，FP32、梯度检查点、学习率 1e-4 至 1e-5、2% 预热余弦调度、种子 42。按实际监督目标加权，尾批保留，单轮连续训练。
 
-标准化文本 SHA256 用于精确去重。五字符片段哈希取最小 64 项，以前六个最小值检索候选，在共同截断范围估计 Jaccard，达到 0.75 即排除后到文档。历史 V4、V5 和旧 V5 来源行优先排除，另行核对早期本地训练发布。近似检索可能漏检，不能据此宣称无语义重复。
+每 50 步及首次跨过每个 20M 边界时保存。阶段目录先原子发布，随后提交滚动收据。若在两者之间退出，验证阶段和待提交状态后续接。遇到非有限数值、磁盘不足或 CUDA 故障，终止该次进程并由用户服务重试。数据或身份不符时不绕过校验。六节点按新增 Val Loss 最低、平局取早选模，含 Base。另报旧 V5 和候选能力变化。final.pt 与 best.pt 分开，锁定后才使用独立 Test。Test 原始窗口明细、汇总及 FP32、INT4、数据、Tokenizer、配置、实现和选模锁均须复核。
 
-历史 300 题、97 条填空及 PR #22 验证、测试和泛化样本只用于筛查。标准化后匹配完整问题或至少 16 个字符的参考答案时排除，单独命中短答案时记录为常识覆盖候选。此规则保留自然知识出现的机会，无法识别所有改写泄漏。
+沿用 PR #22 的 Raw 续写、Chat、填空及候选评分，97 题逐项报告正确答案相对于干扰项均值的每 Token 对数概率差。问答对 Greedy 输出做独立模型六维评分，保留原文、评分理由与适用项分母。工程验收与能力结论分别记录；完成后见实测附录。
 
-抽查发现 Wikibooks 文档 26 为软件教程，局部问答导致整篇误标为对话。Wikipedia 文档 72739 的金融术语误触生活类关键词。类别审核失败，独立事实、流畅度及上下文复审 PENDING。需修订分类和剔除混杂文本，补充有明确使用许可的自然问答、日常及通用段落，再按类别抽检。当前不具备冻结条件。
+## 复现与恢复
 
-## GPU 与恢复诊断
-
-Base 文件为 `runs/v5-language-pilot-20m-repeat-v1/model.pt`，SHA256 为 `b5df228811485fe3cefa6fe1e910e70c7d836861f03479d4c7fad921ff656859`。校验了 147 个 FP32 张量、86,528,640 个参数、24,576 词表、模型配置及 Tokenizer 指纹。重新创建 AdamW，不继承旧优化器、调度器或游标。
-
-T1200 Laptop 4 GiB，PyTorch 2.14.1+cu126，CUDA 12.6。合成输入单次容量探测用时 5.455 秒，峰值分配 1,902,630,912 字节。沿用 PR #21 的 FP32、1024 长度、微批 1、累积 8、梯度检查点和种子 42。新优化器从零启动，采用 2% 线性预热，峰值从 0.00015 降到 0.0001，余弦下降到 0.00001，权重衰减 0.1、梯度裁剪 1.0。此配置只验证可运行性，未比较多组学习率。
-
-独立 DIAGNOSTIC_ONLY 在历史 V5 Train 上使用 800 个不跨文档的中文窗口，输入 819,200 个位置，100 次更新消费 818,400 个监督目标。短程内没有重复目标或 padding，全部属于历史库存。逐步计时总计 534.194 秒（不含保存、恢复及初次加载），1,532.03 监督 Token/s，峰值分配 1,902,630,912 字节。每步核验损失、梯度范数和更新后权重有限，未见 NaN 或 Inf。平均 Loss 5.589443，梯度范数范围 0.8968–2.5000。第 50、100 步分别恢复 400、800 窗口游标和 AdamW 状态，完成后另起进程重载验证。
-
-| 诊断步数 | 1–10 | 11–20 | 21–30 | 31–40 | 41–50 | 51–60 | 61–70 | 71–80 | 81–90 | 91–100 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 平均训练 Loss | 5.6499 | 5.5118 | 5.7285 | 5.5430 | 5.6206 | 5.4247 | 5.6306 | 5.7294 | 5.4848 | 5.5712 |
-
-固定 30 题上，平均输出从 53.53 增至 58.67 Token，Token 四元组重复率从 34.21% 升至 39.00%，字符三元组重复率从 41.37% 升至 48.33%。自行车掉链条的提示在诊断后引出了旅行、酒店和计程车的重复描述。该小样本显示重复风险，不能推断新数据的效应。
-
-[30 组原始续写对照](v5-language-pretrain-diagnostic.md)只覆盖 Base 和短程模型。正式前后对照、Validation 曲线及知识变化曲线 PENDING。
-
-## 能力基线与事先确定的评测规则
-
-复用 PR #22 保存的同一 Base 报告，核对明细文件收据，重新统计候选差值。原 V5 Validation Loss 5.569691，PPL 262.3531。历史 300 题 Raw Greedy 平均生成 53.83 Token，EOS 结束率 15%，字符三元组重复率 44.05%，Token 四元组重复率 36.74%。未在预算内输出 EOS 并不直接等价于回答错误。典型失败为续写重复同一句且脱离提示。
-
-| 类别 | 自由问答 | 自由填空 | Chat 排名 | 填空排名 | 随机期望 | Chat / 填空平均差值 |
-|---|---:|---:|---:|---:|---:|---:|
-| 地理历史 | 0/49 | 0/49 | 11/49 | 7/49 | 25.00% | −0.2193 / −0.2222 |
-| 科学 | 0/48 | 0/48 | 10/48 | 10/48 | 26.74% | +0.0326 / +0.1448 |
-| 总体 | 0/97 | 0/97 | 21/97 | 17/97 | 25.86% | −0.0946 / −0.0406 |
-
-差值为每题正确答案的平均每 Token 条件对数概率减去干扰项同口径均值，再对题目取平均。Base 两种候选识别率均低于随机期望。尚无新增训练后证据判断语言建模、知识、流畅度或切题率的变化。暂缓重启 SFT 或决定扩大到 500M、1B，优先补齐数据并观察连续节点的验证损失、候选差值及盲评。
-
-CPU Smoke 使用 Base 执行 Group Size 128 的 INT4 量化，核验张量、元数据并重载推理，文件 44,730,004 字节。单句 11 个目标的 FP32 / INT4 Loss 分别为 6.428916 和 6.506845，仅作功能检查。正式最优权重、量化体积及能力差异 PENDING。
-
-## 正式流程与未完成验收
-
-按来源和父文档 ID 固定哈希分切分，先排除命中的近似副本。四类分别为 40%、30%、20%、10%，Val 和 Test 各另取 1M。类别最后一篇可截短，保留真实目标。文档独立计算全量因果损失，长文相邻窗口仅共用一个上下文位置。无 padding，不跨文档，无重复监督，保留最后不足 8 窗口的更新。固定种子打乱，按累积目标数首次跨过 20M、40M、60M、80M、100M 时保存，记录实际偏差。滚动状态以原子收据提交，恢复验证哈希、采样计划、更新数、学习率和目标游标。
-
-六个节点按相同协议比较。Base 新 Val 和阶段 1–5 的全部评测均 PENDING。沿用 PR #22 的历史续写、知识和 Chat 协议，保存生成明细。流畅、切题、完整、事实、指令与上下文六项人工评分 PENDING。以新增中文 Val Loss 最低者为最优，平局取较早节点，含 Base。同步报告原 V5 Loss 增量和两种候选正确数变化，若退化须披露后再决定是否采用。锁定选择后才对最优 FP32 和 INT4 计算新 Test。最终阶段另存 final.pt，最优另存 best.pt。正式端到端路径仍未实跑。
-
-## 工程检查
-
-全量 pytest 四个分片分别通过 290、291、291 和 294 项，JUnit 明细去重后为 1,166 项，失败和跳过均为 0。全量运行期间补充了冻结前的历史审计绑定和报告脚本，相关专项与 SFT 回归另行复跑 51 项通过。CPU Smoke 还重放了 PR #22 的历史诊断报告。工程测试不代表正式训练或模型能力验收通过。
-
-## 复现
-
-在仓库根目录恢复原资产相对路径后运行。旧 PR #22 的绝对证据路径可通过环境变量 `MINILLM_ASSET_ROOTS='{"原绝对根路径":"新绝对根路径"}'` 映射，仍验证文件长度和 SHA256。
+使用仓库根目录、原有资产布局和本机 PR #22 的 llama.cpp 运行时。另需 curl、pdftotext、systemd 用户会话。无需人工填写 review.json。重启续跑依赖用户管理器启动，本机已启用 linger。
 
 ```bash
 .venv/bin/python -m pip install -e '.[dev]' -r requirements-pretrain.txt
-.venv/bin/python scripts/run_v5_language_pretrain_100m.py inventory
-.venv/bin/python scripts/audit_v5_pretrain_history.py
-.venv/bin/python scripts/run_v5_language_pretrain_100m.py diagnose
-.venv/bin/python scripts/smoke_v5_pretrain.py
-.venv/bin/python scripts/compare_v5_pretrain_diagnostic.py
-.venv/bin/python scripts/summarize_v5_pretrain_inventory.py
-.venv/bin/python -m pytest
+bash scripts/install_v5_campaign.sh
+systemctl --user status minillm-v5-100m
+tail -f artifacts/v5-auto-100m/campaign.log
 ```
 
-候选清单位于 `artifacts/v5-language-pretrain-100m-v1`。原输入和规则不变时重跑 inventory、历史核查或 diagnose 自动续接。新增来源或修改清洗规则时应使用独立的新库存目录重新审核。冻结要求本地 review.json 提供本版本授权、审核人、许可证据、绑定历史审计的库存摘要、质量审核结论及需排除的 ID，详见 [freeze](../src/minillm/v5_pretrain_release.py)。不得填写虚假通过记录。
-
-以下为解除阻塞后的命令。execute 首次从 Base 开始，后续读取同目录 latest.json。运行资产和报告分别位于 runs 和 reports 下的 v5-language-pretrain-100m-v1，诊断子目录为 DIAGNOSTIC_ONLY。
+若进程退出，服务会自动重试。手动重启同一流程的命令为 `systemctl --user restart minillm-v5-100m`。独立步骤如下，运行服务时不另起相同任务。审核与评分期间单独运行 `bash scripts/v5_review_server.sh`，其余 GPU 步骤释放该服务。
 
 ```bash
+.venv/bin/python scripts/run_v5_language_pretrain_100m.py inventory
+.venv/bin/python scripts/run_v5_language_pretrain_100m.py audit
 .venv/bin/python scripts/run_v5_language_pretrain_100m.py freeze
 .venv/bin/python scripts/run_v5_language_pretrain_100m.py execute
 .venv/bin/python scripts/run_v5_language_pretrain_100m.py evaluate
+.venv/bin/python scripts/run_v5_language_pretrain_100m.py score
+.venv/bin/python scripts/report_v5_auto.py
+.venv/bin/python -m pytest
 ```
+
+数据和审核记录位于 `artifacts/v5-auto-100m`，训练状态位于 `runs/v5-auto-100m`，Test 锁、评测明细及报告位于 `reports/v5-auto-100m`。历史 v1 路径保留。

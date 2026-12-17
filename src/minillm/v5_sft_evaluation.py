@@ -404,20 +404,20 @@ def quantized_best(best, tokenizer, directory):
     return target
 
 
-def test_receipt(lock_path, expected, name, target):
+def test_receipt(lock_path, expected, name, target, *, nodes=TEST_NODES, required=None):
     """Check the whole lock and its live inputs before generation or cache reuse."""
-    if name not in TEST_NODES:
+    if name not in nodes:
         raise ValueError(f"{name}: only Base, selected FP32 and matching INT4 may run Test")
     if not lock_path.is_file() or read_json(lock_path) != expected:
         raise ValueError("Test requires the complete immutable Validation-based protocol lock")
-    if tuple(expected["test_nodes"]) != TEST_NODES:
+    if tuple(expected["test_nodes"]) != nodes:
         raise ValueError("Test population differs from the locked protocol")
     for ref in expected["inputs"].values():
         verified_path(ref)
     binding = {"lock": file_info(lock_path), "node": name}
     if target.exists():
         receipt = _receipt(target, binding)
-        if not {"result.json", "chat-test.jsonl", "chat-test-generated.jsonl"} <= receipt["files"].keys():
+        if not (required or {"result.json", "chat-test.jsonl", "chat-test-generated.jsonl"}) <= receipt["files"].keys():
             raise ValueError("cached Test report is incomplete")
     return binding
 
