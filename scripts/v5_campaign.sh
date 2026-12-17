@@ -57,6 +57,11 @@ if [[ ! -f "$base/frozen/manifest.json" ]];then
     phase freeze
     "$python" -u "$runner" freeze
 fi
+# A suspend-related Xid 154 requires a host reboot. Keep the queue intact.
+while ! "$python" -c 'import torch; assert torch.cuda.is_available(); torch.empty(1,device="cuda")';do
+    phase waiting-for-cuda
+    sleep 300
+done
 phase train
 "$python" -u "$runner" execute
 phase evaluate

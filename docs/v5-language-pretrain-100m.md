@@ -1,6 +1,6 @@
 # MiniLLM-87M 中文继续预训练
 
-**2026-12-17 · RUNNING · Improved using Qwen**。本次在 PR #23 的原分支执行。启动时正式新增 0，历史累计 20,001,696。运行中的实际消费以本地 `runs/v5-auto-100m/latest.json` 所指状态和 `history.json` 为准。历史诊断结果见 [首次库存与预检](v5-language-pretrain-initial.md)。新流程取消人工门禁，人工评分 NOT_REQUIRED。
+**2026-12-17 · 数据处理中，CUDA 暂不可用 · Improved using Qwen**。本次在 PR #23 的原分支执行。启动时正式新增 0，历史累计 20,001,696。运行中的实际消费以本地 `runs/v5-auto-100m/latest.json` 所指状态和 `history.json` 为准。历史诊断结果见 [首次库存与预检](v5-language-pretrain-initial.md)。新流程取消人工门禁，人工评分 NOT_REQUIRED。
 
 ## 数据及许可范围
 
@@ -28,6 +28,15 @@
 每 50 步及首次跨过每个 20M 边界时保存。阶段目录先原子发布，随后提交滚动收据。若在两者之间退出，验证阶段和待提交状态后续接。遇到非有限数值、磁盘不足或 CUDA 故障，终止该次进程并由用户服务重试。数据或身份不符时不绕过校验。六节点按新增 Val Loss 最低、平局取早选模，含 Base。另报旧 V5 和候选能力变化。final.pt 与 best.pt 分开，锁定后才使用独立 Test。Test 原始窗口明细、汇总及 FP32、INT4、数据、Tokenizer、配置、实现和选模锁均须复核。
 
 沿用 PR #22 的 Raw 续写、Chat、填空及候选评分，97 题逐项报告正确答案相对于干扰项均值的每 Token 对数概率差。问答对 Greedy 输出做独立模型六维评分，保留原文、评分理由与适用项分母。工程验收与能力结论分别记录；完成后见实测附录。
+
+
+### 运行事件与自动恢复
+
+2026-12-17（上海时间）11:50，系统发生内存耗尽并终止了一个飞书进程，随后进入并退出休眠。内核记录 NVIDIA Xid 31 和 154，`nvidia-smi -q` 返回 GPU Recovery Action 为 Reboot，独立 PyTorch 进程 CUDA 初始化失败。[NVIDIA 的 Xid 说明](https://docs.nvidia.com/deploy/xid-errors/latest/analyzing-xid-catalog.html)区分设备重置和节点重启。没有重启桌面或重置正在使用的显卡。关掉本地审核服务器默认的 8 GiB 提示缓存，主服务设置 MemoryHigh 5 GiB、MemoryMax 7 GiB、MemorySwapMax 1 GiB。现有记录不足以把系统的内存事件归因到单个进程。
+
+故障后审核模型由 llama.cpp 自动回退到 CPU，沿用同一模型哈希并重用已存决策。后端数值差异可能影响边界判断。正式训练只使用 CUDA，若初始化失败，服务保留审核与冻结进度等待设备恢复。系统启动后由用户服务自动复查。
+
+故障前专项与 SFT 回归 60 项通过。故障跨越第一次 1,175 项全量运行，该轮 1,014 通过、113 失败、48 错误，日志包含设备不可用及训练中止后的连带失败。故障后专项 CPU 复跑 58 通过、2 个 CUDA 用例跳过。原始测试证据保存在本地 reports/v5-auto-100m，不能以 CPU 复跑代替最终 CUDA 验收。
 
 ## 复现与恢复
 

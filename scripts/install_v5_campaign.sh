@@ -20,6 +20,9 @@ Restart=on-failure
 RestartSec=120
 TimeoutStopSec=60
 Nice=5
+MemoryHigh=5G
+MemoryMax=7G
+MemorySwapMax=1G
 [Install]
 WantedBy=default.target
 UNIT
