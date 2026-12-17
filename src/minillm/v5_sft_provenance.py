@@ -1,5 +1,6 @@
 """Replay candidate admission against separately supplied source evidence."""
 import json
+import os
 from pathlib import Path
 import re
 
@@ -16,6 +17,16 @@ def reference(path):
 
 def verified_path(ref):
     path = Path(ref["path"])
+    roots = json.loads(os.environ.get("MINILLM_ASSET_ROOTS", "{}"))
+    for old in sorted(roots, key=len, reverse=True):
+        if not Path(old).is_absolute() or not Path(roots[old]).is_absolute():
+            raise ValueError("asset roots must be absolute")
+        if path.is_relative_to(old):
+            root = Path(roots[old]).resolve()
+            path = (root / path.relative_to(old)).resolve()
+            if not path.is_relative_to(root):
+                raise ValueError("asset path escapes mapped root")
+            break
     verify_file(path, ref["file"])
     return path
 
