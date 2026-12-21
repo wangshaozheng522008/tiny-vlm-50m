@@ -24,6 +24,17 @@ def command(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
+def network_command(*args):
+    """Retry transient network failures without restarting completed local tests."""
+    for attempt in range(10):
+        try:
+            return command(*args)
+        except subprocess.CalledProcessError:
+            if attempt == 9:
+                raise
+            time.sleep(min(120, 10 * (attempt + 1)))
+
+
 def render():
     from report_v5_auto import main
 
@@ -75,7 +86,7 @@ def main(expected):
         )
     ):
         raise ValueError("unexpected worktree or branch")
-    pr = json.loads(command("gh", "api", API))
+    pr = json.loads(network_command("gh", "api", API))
     if (
         pr["state"] != "open"
         or pr["head"]["sha"] != expected
@@ -143,11 +154,11 @@ def main(expected):
         str(DEST),
         str(DOC),
     )
-    command("git", "push", "origin", f"HEAD:refs/heads/{BRANCH}")
+    network_command("git", "push", "origin", f"HEAD:refs/heads/{BRANCH}")
     published_head = command("git", "rev-parse", "HEAD")
     # GitHub may expose the old PR head briefly after accepting the push.
     for _ in range(60):
-        remote = json.loads(command("gh", "api", API))
+        remote = json.loads(network_command("gh", "api", API))
         if remote["state"] != "open" or remote["head"]["ref"] != BRANCH:
             raise ValueError("PR branch or state changed during publication")
         if remote["head"]["sha"] == published_head:
@@ -180,11 +191,25 @@ Improved using Qwen。限内部非商业研究。PR #21 Base 重新初始化 Ada
     body_path = REPORT / "pr-final.md"
     body_path.write_text(body, encoding="utf-8")
     updated = json.loads(
-        command("gh", "api", "-X", "PATCH", API, "-F", f"body=@{body_path}")
+        network_command("gh", "api", "-X", "PATCH", API, "-F", f"body=@{body_path}")
     )
     if updated["head"]["sha"] != published_head:
         raise ValueError("PR head changed")
-    command("gh", "pr", "ready", "23")
+    for attempt in range(10):
+        current = json.loads(network_command("gh", "api", API))
+        if current["head"]["sha"] != published_head or current["state"] != "open":
+            raise ValueError("PR changed before ready-for-review")
+        if not current["draft"]:
+            return
+        try:
+            command("gh", "pr", "ready", "23")
+        except subprocess.CalledProcessError:
+            if attempt == 9:
+                raise
+        time.sleep(5)
+    current = json.loads(network_command("gh", "api", API))
+    if current["draft"] or current["head"]["sha"] != published_head:
+        raise ValueError("ready-for-review was not confirmed")
 
 
 if __name__ == "__main__":
