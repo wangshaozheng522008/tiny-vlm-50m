@@ -1,6 +1,6 @@
 # MiniLLM-87M 中文继续预训练
 
-**2026-12-21 · 正式新增 100M 已完成，评测继续运行 · Improved using Qwen**。本次实际累计 120,001,696 个监督目标。六个阶段权重已保存，最终能力评测、INT4、独立 Test、模型评分和全量 pytest 完成后发布正式实测附录。历史诊断见 [首次库存与预检](v5-language-pretrain-initial.md)。人工评分 NOT_REQUIRED。
+**完成 100,000,000 个新增监督 Token · Improved using Qwen**。见 [正式实验报告](v5-pretrain-results/results.md) 和 [实测资产摘要](v5-pretrain-results/results.json)。全量 pytest 1176 项通过，0 失败、0 跳过。人工评分 NOT_REQUIRED。
 
 ## 数据及许可范围
 
