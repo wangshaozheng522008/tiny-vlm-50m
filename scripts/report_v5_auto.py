@@ -2,13 +2,16 @@
 
 from html import escape
 from pathlib import Path
+from collections import Counter
+import math
 from statistics import mean
 
 from minillm.assessment_io import read_json, records
-from minillm.corpus_utils import file_info, verify_file
+from minillm.corpus_utils import file_info, identity, verify_file
 from minillm.v5_pretrain import campaign_settings, publish
 from minillm.v5_pretrain_release import quotas
 from minillm.v5_sft_evaluation import RUBRIC, _receipt
+from minillm.v5_pretrain_score import score
 
 
 def curve(series):
@@ -44,6 +47,45 @@ def surface(text):
     return escape(text).replace("|", "&#124;").replace("\n", "↵") or "∅"
 
 
+def dataset_statistics(root, manifest):
+    """Recheck exact frozen file identities and calculate admitted source totals."""
+    evidence = {key: value for key, value in manifest.items() if key != "content_id"}
+    if identity(evidence) != manifest["content_id"]:
+        raise ValueError("changed frozen manifest")
+    for name, info in manifest["files"].items():
+        verify_file(root / name, info)
+    sources = {}
+    seen = set()
+    for split in ("train", "val", "test"):
+        counts = Counter()
+        categories = Counter()
+        raw = stored = synthetic = documents = 0
+        for row in read_json(root / f"{split}.json"):
+            key, n = row["id"], row["tokens"]
+            if key in seen or not 2 <= n <= row["original"]:
+                raise ValueError("overlapping split or invalid document")
+            seen.add(key)
+            documents += 1
+            counts[key.split(":", 1)[0]] += n - 1
+            categories[row["category"]] += n - 1
+            raw += row["original"]
+            stored += n
+            synthetic += (n - 1) * row["synthetic"]
+        stat = manifest["statistics"][split]
+        if stat != dict(
+            documents=documents,
+            supervised=dict(categories),
+            raw=raw,
+            stored=stored,
+            synthetic=synthetic,
+            padding=0,
+            repeated_targets=0,
+        ):
+            raise ValueError(f"inconsistent frozen statistics: {split}")
+        sources[split] = dict(counts)
+    return sources
+
+
 def main():
     cfg = campaign_settings()
     report = Path(cfg["report"])
@@ -64,6 +106,19 @@ def main():
         )
     ):
         raise ValueError("unverified budget")
+    previous = 0
+    for step, row in enumerate(history, 1):
+        if (
+            row["step"] != step
+            or row["tokens"] <= previous
+            or not all(math.isfinite(row[key]) for key in ("loss", "grad_norm", "lr"))
+        ):
+            raise ValueError(f"invalid training history at step {step}")
+        previous = row["tokens"]
+    if previous != done["tokens"] or len(history) != done["steps"]:
+        raise ValueError("training history differs from final receipt")
+    source_totals = dataset_statistics(root, manifest)
+    score(replay=True)
     selection = read_json(report / "selection.json")
     names = [*(f"stage-{i}" for i in range(6)), "best-int4"]
     best = names[selection["best"]]
@@ -74,15 +129,24 @@ def main():
         raise ValueError("over budget")
     results = {}
     grades = {}
+    evaluation_receipts = {}
+    stage_receipts = {}
     tokens = []
     for name in names:
         folder = report / name
         binding = read_json(folder / "manifest.json")["binding"]
         _receipt(folder, binding)
+        evaluation_receipts[name] = file_info(folder / "manifest.json")
         results[name] = read_json(folder / "result.json")
         grades[name] = read_json(report / (name + "-grades.json"))
         if name != "best-int4":
-            step = read_json(out / name / "validation.json")["last"]
+            stage = out / name
+            stage_manifest = read_json(stage / "manifest.json")
+            _receipt(stage, stage_manifest["binding"])
+            if stage_manifest["files"]["model.pt"] != binding["model"]:
+                raise ValueError(f"wrong weights evaluated: {name}")
+            stage_receipts[name] = file_info(stage / "manifest.json")
+            step = read_json(stage / "validation.json")["last"]
             tokens.append(step["tokens"] if step else 0)
     lines = [
         "# PR #23 正式继续预训练实测附录",
@@ -100,15 +164,69 @@ def main():
     ]
     for key, group in manifest["review"]["groups"].items():
         trials = group["trials"]
-        score = "，".join(
+        pass_counts = "，".join(
             f"{sum(e['accepted'] for e in t['samples'])}/{len(t['samples'])}"
             for t in trials
         )
-        lines.append(f"|{key}|{trials[0]['size']}|{score}|{group['size']}|")
+        lines.append(f"|{key}|{trials[0]['size']}|{pass_counts}|{group['size']}|")
     for split, stat in manifest["statistics"].items():
         lines.append(
             f"\n{split} 包含 {stat['documents']} 篇，截断前 {stat['raw']} Token，实际存储 {stat['stored']}，监督 {sum(stat['supervised'].values())}，其中合成 {stat['synthetic']}。重复消费及填充均为 0。"
         )
+    lines.extend(
+        ["", "| 来源 | Train 目标 | Val 目标 | Test 目标 |", "|---|---:|---:|---:|"]
+    )
+    for name in sorted(manifest["inventory"]["inventory"]):
+        values = [source_totals[s].get(name, 0) for s in ("train", "val", "test")]
+        lines.append(f"| {name} | {values[0]:,} | {values[1]:,} | {values[2]:,} |")
+    filters = Counter()
+    rows_seen = 0
+    for item in manifest["inventory"]["inventory"].values():
+        rows_seen += item["rows"]
+        filters.update(item["counts"])
+    excluded_counts = {
+        k: v
+        for k, v in filters.items()
+        if k not in (*quotas("train"), "documents", "raw_tokens", "common_answer_only")
+    }
+    lines.extend(
+        [
+            "",
+            f"输入记录共 {rows_seen:,} 条，初筛候选 {filters['documents']:,} 篇。"
+            f"普通短答案命中记录 {filters['common_answer_only']:,}。"
+            "详细许可与版本见主报告中的独立来源清单。",
+            "",
+            "| 清洗统计字段 | 排除记录 |",
+            "|---|---:|",
+        ]
+    )
+    for key, count in sorted(excluded_counts.items()):
+        lines.append(f"| {key} | {count:,} |")
+    lines.extend(
+        [
+            "",
+            "## 实际训练记录",
+            "",
+            "| 节点 | 更新步 | 新增目标 | 边界偏差 | LR | 最近 Loss | 最近梯度范数 | 累计更新秒 |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for i in range(6):
+        stage = read_json(out / f"stage-{i}" / "validation.json")
+        last = stage["last"]
+        if last:
+            lines.append(
+                f"| Stage {i} | {last['step']} | {last['tokens']:,} | "
+                f"{last['tokens'] - i * 20000000:+,} | {last['lr']:.8f} | "
+                f"{last['loss']:.4f} | {last['grad_norm']:.4f} | {stage['elapsed']:.2f} |"
+            )
+        else:
+            lines.append("| Base | 0 | 0 | 0 | — | — | — | 0 |")
+    diagnostic = read_json(out / "DIAGNOSTIC_ONLY/complete.json")
+    lines.append(
+        f"\n新语料长度分布诊断完成 {diagnostic['steps']} 步，"
+        f"消费 {diagnostic['tokens']:,} 个监督目标，更新计时 {diagnostic['training_seconds']:.2f} 秒。"
+    )
     lines.extend(
         [
             "",
@@ -199,6 +317,14 @@ def main():
     lines.append(
         f"\n锁定选模后 Test Loss 分别为 FP32 {test['best']['all']['loss']:.4f}，INT4 {test['int4']['all']['loss']:.4f}。"
     )
+    lines.append(
+        f"Test PPL 分别为 {test['best']['all']['ppl']:.4f} 和 {test['int4']['all']['ppl']:.4f}。"
+    )
+    for category in quotas("test"):
+        lines.append(
+            f"- {category} Test Loss，FP32 {test['best'][category]['loss']:.4f}，"
+            f"INT4 {test['int4'][category]['loss']:.4f}。"
+        )
     delta = (
         results["stage-5"]["validation"]["all"]["loss"]
         - results["stage-0"]["validation"]["all"]["loss"]
@@ -261,6 +387,30 @@ def main():
         dict(
             content_id=manifest["content_id"],
             statistics=manifest["statistics"],
+            sources=source_totals,
+            frozen_manifest=file_info(root / "manifest.json"),
+            frozen_files=manifest["files"],
+            inventory_rows=rows_seen,
+            cleaning=excluded_counts,
+            quality_review=manifest["review"],
+            training=done,
+            diagnostic=diagnostic,
+            stage_receipts=stage_receipts,
+            evaluation_receipts=evaluation_receipts,
+            grading_receipts={
+                n: file_info(report / (n + "-grades.json")) for n in names
+            },
+            grading={
+                n: {
+                    s: {k: v for k, v in summary.items() if k != "grade_files"}
+                    for s, summary in grades[n].items()
+                }
+                for n in names
+            },
+            test_receipts={
+                n: file_info(report / f"test-{n}-receipt.json")
+                for n in ("best", "int4")
+            },
             selection=selection,
             models={n: file_info(out / n / "model.pt") for n in names[:-1]},
             int4=quant,

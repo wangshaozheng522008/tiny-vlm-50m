@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 from xml.etree import ElementTree
 
 from minillm.assessment_io import read_json
-from minillm.corpus_utils import verify_file
+from minillm.corpus_utils import file_info, verify_file
+from minillm.v5_pretrain import publish
 
 BRANCH = "feat/v5-language-pretrain-100m"
 API = "repos/wangshaozheng522008/tiny-vlm-50m/pulls/23"
@@ -115,6 +117,15 @@ def main(expected):
     ):
         raise ValueError("checkout changed during validation")
     n = len(cases)
+    data["pytest"] = dict(
+        tested_commit=expected,
+        passed=n,
+        failed=0,
+        skipped=0,
+        junit=file_info(xml),
+        log=file_info(REPORT / "pytest-final.log"),
+    )
+    publish(REPORT / "publish/results.json", data)
     DEST.mkdir(exist_ok=False)
     for name in ("results.md", "results.json", "loss.svg", "knowledge.svg"):
         (DEST / name).write_bytes((REPORT / "publish" / name).read_bytes())
@@ -133,6 +144,19 @@ def main(expected):
         str(DOC),
     )
     command("git", "push", "origin", f"HEAD:refs/heads/{BRANCH}")
+    published_head = command("git", "rev-parse", "HEAD")
+    # GitHub may expose the old PR head briefly after accepting the push.
+    for _ in range(60):
+        remote = json.loads(command("gh", "api", API))
+        if remote["state"] != "open" or remote["head"]["ref"] != BRANCH:
+            raise ValueError("PR branch or state changed during publication")
+        if remote["head"]["sha"] == published_head:
+            break
+        if remote["head"]["sha"] != expected:
+            raise ValueError("unexpected PR head during publication")
+        time.sleep(2)
+    else:
+        raise ValueError("PR head did not refresh after push")
     base = data["metrics"]["stage-0"]
     last = data["metrics"]["stage-5"]
 
@@ -153,8 +177,12 @@ Improved using Qwen。限内部非商业研究。PR #21 Base 重新初始化 Ada
 
 [报告及复现](docs/v5-language-pretrain-100m.md) · [曲线、30 组对比和建议](docs/v5-pretrain-results/results.md)。等待审查，不自动合并。
 """
-    updated = json.loads(command("gh", "api", "-X", "PATCH", API, "-f", "body=" + body))
-    if updated["head"]["sha"] != command("git", "rev-parse", "HEAD"):
+    body_path = REPORT / "pr-final.md"
+    body_path.write_text(body, encoding="utf-8")
+    updated = json.loads(
+        command("gh", "api", "-X", "PATCH", API, "-F", f"body=@{body_path}")
+    )
+    if updated["head"]["sha"] != published_head:
         raise ValueError("PR head changed")
     command("gh", "pr", "ready", "23")
 

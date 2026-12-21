@@ -320,3 +320,34 @@ def test_end_to_end_after_stage_before_commit(
     (tmp_path / "test-int4/windows.jsonl").write_text("")
     with pytest.raises(CorpusError):
         campaign.locked_tests(*args)
+
+
+def test_grade_replay_requires_raw_evidence(tmp_path, monkeypatch):
+    from minillm import v5_pretrain_score as grading
+
+    row = dict(
+        prompt=[{"role": "user", "content": "下雨了怎么办？"}],
+        reference="带伞",
+        text="带伞。",
+    )
+    weight = {"sha256": "fixture"}
+    monkeypatch.setattr(
+        grading, "complete", lambda *args: {"content": "111111\n答复切题。"}
+    )
+    with pytest.raises(FileNotFoundError):
+        grading.judge(row, weight, tmp_path, replay=True)
+    grades, proof = grading.judge(row, weight, tmp_path)
+    assert grades["relevance"] == "1"
+    assert grades["context_understanding"] == "X"
+
+    def unexpected_model_call(*args):
+        pytest.fail("replay called the model")
+
+    monkeypatch.setattr(grading, "complete", unexpected_model_call)
+    assert grading.judge(row, weight, tmp_path, replay=True) == (grades, proof)
+    grade_file = next(tmp_path.glob("*.json"))
+    payload = json.loads(grade_file.read_text())
+    payload["raw"]["content"] = "X11111\n无效评分。"
+    grade_file.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="incomplete grade"):
+        grading.judge(row, weight, tmp_path, replay=True)
