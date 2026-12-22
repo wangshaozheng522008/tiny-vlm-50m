@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320">
+<rect width="840" height="320" fill="white"/>
+<path d="M70 45V275" stroke="#dae2ec"/><text x="70" y="300" text-anchor="middle">0M</text>
+<path d="M70 275H800" stroke="#dae2ec"/><text x="62" y="279" text-anchor="end">0.175</text>
+<path d="M216 45V275" stroke="#dae2ec"/><text x="216" y="300" text-anchor="middle">20M</text>
+<path d="M70 229H800" stroke="#dae2ec"/><text x="62" y="233" text-anchor="end">0.208</text>
+<path d="M362 45V275" stroke="#dae2ec"/><text x="362" y="300" text-anchor="middle">40M</text>
+<path d="M70 183H800" stroke="#dae2ec"/><text x="62" y="187" text-anchor="end">0.241</text>
+<path d="M508 45V275" stroke="#dae2ec"/><text x="508" y="300" text-anchor="middle">60M</text>
+<path d="M70 137H800" stroke="#dae2ec"/><text x="62" y="141" text-anchor="end">0.274</text>
+<path d="M654 45V275" stroke="#dae2ec"/><text x="654" y="300" text-anchor="middle">80M</text>
+<path d="M70 91H800" stroke="#dae2ec"/><text x="62" y="95" text-anchor="end">0.307</text>
+<path d="M800 45V275" stroke="#dae2ec"/><text x="800" y="300" text-anchor="middle">100M</text>
+<path d="M70 45H800" stroke="#dae2ec"/><text x="62" y="49" text-anchor="end">0.340</text>
+<text x="70" y="26" fill="#305bb6">chat</text><polyline points="70.00,217.50 216.01,217.50 362.03,102.50 508.02,73.75 654.02,102.50 800.00,45.00" stroke="#305bb6" stroke-width="2" fill="none"/>
+<text x="250" y="26" fill="#dd5828">cloze</text><polyline points="70.00,275.00 216.01,116.88 362.03,131.25 508.02,131.25 654.02,102.50 800.00,102.50" stroke="#dd5828" stroke-width="2" fill="none"/>
+<text x="430" y="26" fill="#009277">chance</text><polyline points="70.00,158.80 216.01,158.80 362.03,158.80 508.02,158.80 654.02,158.80 800.00,158.80" stroke="#009277" stroke-width="2" fill="none"/>
+</svg>

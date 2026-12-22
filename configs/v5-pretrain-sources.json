@@ -1,0 +1,331 @@
+{
+  "licenses": {
+    "wikimedia": [
+      {
+        "path": "artifacts/v5-auto-100m/research/foundation.wikimedia.org_wiki_Policy:Terms_of_Use",
+        "url": "https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use",
+        "bytes": 153083,
+        "sha256": "279456c8d2764728218ffc389776bbe493561810e9e6ff8227656f3837f93ee7",
+        "observed_utc": "2026-12-17T03:24:08.461979+00:00"
+      },
+      {
+        "path": "artifacts/v5-auto-100m/research/creativecommons.org_licenses_by-sa_4.0_legalcode.txt",
+        "url": "https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt",
+        "bytes": 20138,
+        "sha256": "28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5",
+        "observed_utc": "2026-12-17T03:24:08.362978+00:00"
+      }
+    ],
+    "smoltalk": [
+      {
+        "path": "artifacts/v5-auto-100m/licenses/community.pdf",
+        "url": "https://huggingface.co/datasets/opencsg/smoltalk-chinese/resolve/5edf5d0d7b06794755cf78b274a150a4efe1c9d4/opencsg%E6%A8%A1%E5%9E%8B%E7%A4%BE%E5%8C%BA%E8%AE%B8%E5%8F%AF%E5%8D%8F%E8%AE%AE.pdf",
+        "bytes": 187800,
+        "sha256": "8244a039601523a6ca173bec9ddbea4ed91de4174d5b24031e89065a216d542b",
+        "observed_utc": "2026-12-17T03:25:59.538453+00:00"
+      },
+      {
+        "path": "artifacts/v5-auto-100m/licenses/apache",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "bytes": 11358,
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "observed_utc": "2026-12-17T03:26:00.876471+00:00"
+      },
+      {
+        "path": "artifacts/v5-auto-100m/research/smoltalk-chinese.md",
+        "url": "https://huggingface.co/datasets/opencsg/smoltalk-chinese/resolve/5edf5d0d7b06794755cf78b274a150a4efe1c9d4/README.md",
+        "bytes": 15939,
+        "sha256": "669df1d4efb20c23269277d765e58ae59c09ad1a5785fca43a3db6f5b6673387",
+        "observed_utc": "2026-12-17T03:25:32.831101+00:00"
+      },
+      {
+        "path": "artifacts/v5-auto-100m/research/qwen25",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-72B-Instruct/raw/main/LICENSE",
+        "bytes": 6962,
+        "sha256": "8aff84e2629edb092f195c1d91bc368d8bb40eeb5fcedce2df19e405ee2cc876",
+        "observed_utc": "2026-12-17T03:25:48.907313+00:00"
+      },
+      {
+        "path": "artifacts/v5-auto-100m/licenses/deepseek",
+        "url": "https://raw.githubusercontent.com/deepseek-ai/DeepSeek-V2/main/LICENSE-MODEL",
+        "bytes": 13760,
+        "sha256": "a3a0e9449cb691a12f4de1d03725fd41326614fdeaf5d80b28c51187da0bed0e",
+        "observed_utc": "2026-12-17T03:26:20.827733+00:00"
+      }
+    ]
+  },
+  "sources": [
+    {
+      "id": "smoltalk-advice-seeking",
+      "policy": "smoltalk",
+      "version": "5edf5d0d7b06794755cf78b274a150a4efe1c9d4",
+      "format": "parquet",
+      "file": {
+        "path": "artifacts/v5-auto-100m/raw/advice-seeking.parquet",
+        "url": "https://huggingface.co/datasets/opencsg/smoltalk-chinese/resolve/5edf5d0d7b06794755cf78b274a150a4efe1c9d4/advice-seeking.parquet",
+        "bytes": 31104776,
+        "sha256": "e794055e0118afd5079f165f9c505128e1c3b435d55cd6e5941c28f473f3b65e",
+        "observed_utc": "2026-12-17T03:26:03.117501+00:00"
+      }
+    },
+    {
+      "id": "smoltalk-everyday",
+      "policy": "smoltalk",
+      "version": "5edf5d0d7b06794755cf78b274a150a4efe1c9d4",
+      "format": "parquet",
+      "file": {
+        "path": "artifacts/v5-auto-100m/raw/everyday.parquet",
+        "url": "https://huggingface.co/datasets/opencsg/smoltalk-chinese/resolve/5edf5d0d7b06794755cf78b274a150a4efe1c9d4/everyday.parquet",
+        "bytes": 16703662,
+        "sha256": "8c7ccee012ec1486a673d2a09970d6263ea3abe34e4f3fa788f30febb30957e4",
+        "observed_utc": "2026-12-17T03:26:01.274476+00:00"
+      }
+    },
+    {
+      "id": "smoltalk-information-seeking",
+      "policy": "smoltalk",
+      "version": "5edf5d0d7b06794755cf78b274a150a4efe1c9d4",
+      "format": "parquet",
+      "file": {
+        "path": "artifacts/v5-auto-100m/raw/information-seeking.parquet",
+        "url": "https://huggingface.co/datasets/opencsg/smoltalk-chinese/resolve/5edf5d0d7b06794755cf78b274a150a4efe1c9d4/information-seeking.parquet",
+        "bytes": 25153384,
+        "sha256": "ea7f9947804c3146348394177ce1298912ea3056f129a2ccbc25d5ce498e4b40",
+        "observed_utc": "2026-12-17T03:26:04.718522+00:00"
+      }
+    },
+    {
+      "id": "smoltalk-planning",
+      "policy": "smoltalk",
+      "version": "5edf5d0d7b06794755cf78b274a150a4efe1c9d4",
+      "format": "parquet",
+      "file": {
+        "path": "artifacts/v5-auto-100m/raw/planning.parquet",
+        "url": "https://huggingface.co/datasets/opencsg/smoltalk-chinese/resolve/5edf5d0d7b06794755cf78b274a150a4efe1c9d4/planning.parquet",
+        "bytes": 38476173,
+        "sha256": "53e42c789a52943e48380590ffdc4fed5818e49f873f71daf1ed0b6c97d4f275",
+        "observed_utc": "2026-12-17T03:26:04.967525+00:00"
+      }
+    },
+    {
+      "id": "candidate-zh-wikivoyage",
+      "policy": "wikimedia",
+      "version": "20261101",
+      "format": "jsonl",
+      "file": {
+        "path": "data/raw/candidate-zh-wikivoyage/zhwikivoyage-20261101-pages.jsonl",
+        "url": "https://dumps.wikimedia.org/zhwikivoyage/20261101/zhwikivoyage-20261101-pages-articles.xml.bz2",
+        "bytes": 16997337,
+        "sha256": "ead0492ed5a293f1258280a12452c9d5b80dd68781f0a5f6271c85aa36f164ef",
+        "observed_utc": "2026-11-26T08:45:32.810320+00:00"
+      },
+      "extraction": {
+        "characters": 6156468,
+        "cleaner": "clean_wikitext/1",
+        "complete_input_scan": true,
+        "extraction_status": "COMPLETE",
+        "input": {
+          "bytes": 14449233,
+          "path": "/home/voyah/work_space/git_ws/min_llm/data/raw/candidate-zh-wikivoyage/zhwikivoyage-20261101-pages-articles.xml.bz2",
+          "sha256": "5d6e604f8f8f6e571be38b67c8572660e48f3056f0a75721dffbd7f05292cfa1"
+        },
+        "input_verified_after_extraction": true,
+        "max_pages": null,
+        "namespaces": [
+          0
+        ],
+        "output": {
+          "bytes": 16997337,
+          "path": "/home/voyah/work_space/git_ws/min_llm/data/raw/candidate-zh-wikivoyage/zhwikivoyage-20261101-pages.jsonl",
+          "sha256": "ead0492ed5a293f1258280a12452c9d5b80dd68781f0a5f6271c85aa36f164ef"
+        },
+        "pages_kept": 5598,
+        "pages_seen": 16129,
+        "partial_extraction": false,
+        "schema": "wiki-dump-extraction/1",
+        "seconds": 10.364,
+        "sha256": "ea8586465efcc620ff16bdf9d7a3ac0feb659527f8c564b4cacbcfb36e447af0",
+        "skipped": {
+          "empty_after_cleaning": 4,
+          "namespace": 7716,
+          "redirect": 2811
+        },
+        "source_id": "candidate-zh-wikivoyage"
+      },
+      "attribution": "https://zh.wikivoyage.org/w/index.php?oldid={revision_id}"
+    },
+    {
+      "id": "candidate-zh-wikipedia",
+      "policy": "wikimedia",
+      "version": "20261101",
+      "format": "jsonl",
+      "file": {
+        "path": "data/raw/candidate-zh-wikipedia/zhwiki-20261101-pages.jsonl",
+        "url": "https://dumps.wikimedia.org/zhwiki/20261101/zhwiki-20261101-pages-articles.xml.bz2",
+        "bytes": 2977599196,
+        "sha256": "46f63cef5be5cd3c0eaa14c268169b78046c93b2e4b4413bb3432904021dae58",
+        "observed_utc": "2026-11-17T13:44:42.690087+00:00"
+      },
+      "extraction": {
+        "characters": 1095459302,
+        "cleaner": "clean_wikitext/1",
+        "input": {
+          "bytes": 3452366696,
+          "path": "/home/voyah/work_space/git_ws/min_llm/data/raw/candidate-zh-wikipedia/zhwiki-20261101-pages-articles.xml.bz2",
+          "sha256": "190f5f03dbca26cf9e8f3b7f3027b3c43cb0b41d234f11242f21d4f19faf72a2"
+        },
+        "namespaces": [
+          0
+        ],
+        "output": {
+          "bytes": 2977599196,
+          "path": "/home/voyah/work_space/git_ws/min_llm/data/raw/candidate-zh-wikipedia/zhwiki-20261101-pages.jsonl",
+          "sha256": "46f63cef5be5cd3c0eaa14c268169b78046c93b2e4b4413bb3432904021dae58"
+        },
+        "pages_kept": 1562728,
+        "pages_seen": 4982385,
+        "schema": "wiki-dump-extraction/1",
+        "seconds": 836.928,
+        "sha256": "9f126a12b8f47c26265ecdbf3905fb2fe462da65d9468935329c34914cf5c9a7",
+        "skipped": {
+          "empty_after_cleaning": 1126,
+          "namespace": 1957220,
+          "redirect": 1461311
+        },
+        "source_id": "candidate-zh-wikipedia"
+      },
+      "attribution": "https://zh.wikipedia.org/w/index.php?oldid={revision_id}"
+    },
+    {
+      "id": "smoltalk-brainstorming",
+      "policy": "smoltalk",
+      "version": "5edf5d0d7b06794755cf78b274a150a4efe1c9d4",
+      "format": "parquet",
+      "file": {
+        "path": "artifacts/v5-auto-100m/raw/brainstorming.parquet",
+        "url": "https://huggingface.co/datasets/opencsg/smoltalk-chinese/resolve/5edf5d0d7b06794755cf78b274a150a4efe1c9d4/brainstorming.parquet",
+        "sha256": "c5a0063cacc5a64bab819fee69ce0e2a2839e2d26a4ff56d5f0ea8ed41378436",
+        "bytes": 41632915,
+        "observed_utc": "2026-12-17T03:39:14.203338+00:00"
+      }
+    }
+  ],
+  "history": {
+    "runs/minillm-87m/corpus/test.text.jsonl": {
+      "bytes": 374760,
+      "sha256": "3602b7adb75f54b2d26e88332f627783f2246d63a3cf09e566008817549d686b"
+    },
+    "runs/minillm-87m/corpus/train.text.jsonl": {
+      "bytes": 17662512,
+      "sha256": "9f66c79286f3c2d0a7c253cfd2755546038997c61f1c136225a86f5f166a9d63"
+    },
+    "runs/minillm-87m/corpus/val.text.jsonl": {
+      "bytes": 353483,
+      "sha256": "885a39ef23a5580489ab2a2f5dc95b1c180bd35d63709f6af67360d8b3d32c6e"
+    },
+    "data/processed/minillm-pilot-research-v1/test.text.jsonl": {
+      "bytes": 2887143,
+      "sha256": "c059fb738a8da27c7226b50de22668069910f988659dc939b242fd096f0559ae"
+    },
+    "data/processed/minillm-pilot-research-v1/train.text.jsonl": {
+      "bytes": 141283234,
+      "sha256": "1753cc48361340ce9535457d228175d413b77b169e455129a513d7b14dbcb372"
+    },
+    "data/processed/minillm-pilot-research-v1/val.text.jsonl": {
+      "bytes": 2932111,
+      "sha256": "b72a275a858d5189a69d8d36666d976a9bcbf05e46caca2a0ff55d6b2d11eee5"
+    },
+    "data/processed/minillm-pilot-research-v2/test.text.jsonl": {
+      "bytes": 2624545,
+      "sha256": "3c60119734209b7c498aa127555f9f94e69933bb7e6d83b20cab751d60053e59"
+    },
+    "data/processed/minillm-pilot-research-v2/train.text.jsonl": {
+      "bytes": 127835598,
+      "sha256": "3d679b211ca71cc1b2124444e850dd42409ff4be88f779c68a19d41e55723de5"
+    },
+    "data/processed/minillm-pilot-research-v2/val.text.jsonl": {
+      "bytes": 2678114,
+      "sha256": "8f6b6fe6d89dbba1ca40118052573257ffc853a958b7b5c9605fae0831899984"
+    },
+    "data/processed/minillm-pilot-research-v3/test.text.jsonl": {
+      "bytes": 2827849,
+      "sha256": "15114def6f4dd299f5260af6b7f9b0d753a0fc30d2e8d36fbe97c6ef50767eb3"
+    },
+    "data/processed/minillm-pilot-research-v3/train.text.jsonl": {
+      "bytes": 136378185,
+      "sha256": "bac1639dddc5f130d4c1548c2a5461b28312ae86b31d1a8870a5cd0f8476b010"
+    },
+    "data/processed/minillm-pilot-research-v3/val.text.jsonl": {
+      "bytes": 2824029,
+      "sha256": "45a6723c97834787d99648921ac8b1492824fd0dffad9ba678a200e2c4c361ca"
+    },
+    "data/pretrain-minimind/test.jsonl": {
+      "bytes": 1136435,
+      "sha256": "7678041e6c444aba13c6abc4c6696bddb0d4f92f8b71dcaf6f0916e84f576814"
+    },
+    "data/pretrain-minimind/train-20k.jsonl": {
+      "bytes": 5547814,
+      "sha256": "647f04750bbabd0d3126cb0ea807028755c578174156a2b6b83641ab63298b61"
+    },
+    "data/pretrain-minimind/train.jsonl": {
+      "bytes": 50909722,
+      "sha256": "459160a7feb7df4f6e83bb340ac443f34fdd6c7c492c67a569d38a85afe5858c"
+    },
+    "data/pretrain-minimind/val.jsonl": {
+      "bytes": 1022077,
+      "sha256": "a1960e9f02a913a3c7e0f42accf8d0fbccbe645a317330afd9b9d42efa70d3da"
+    },
+    "artifacts/corpus/minillm-corpus-v5-language-10m-v1-reviewed-final/train.text.jsonl": {
+      "bytes": 105720168,
+      "sha256": "eb3ff6314938905578afa1be435dc29131a1c367c59495668fd5240dd08333c4"
+    },
+    "artifacts/corpus/minillm-corpus-v5-language-10m-v1-reviewed-final/val.text.jsonl": {
+      "bytes": 1976073,
+      "sha256": "8b7fbb1ac0ae56d1595f78618bffdeeb97bcc3b74b997ba03d618b647f42417a"
+    },
+    "artifacts/corpus/minillm-corpus-v5-language-10m-v1-reviewed-final/test.text.jsonl": {
+      "bytes": 2154228,
+      "sha256": "6360c36427cea328d3927085a6ed6767bee776f61db0172b2d9299715ab570e4"
+    },
+    "artifacts/corpus/minillm-corpus-v4-language-pilot-2m-v1/train.text.jsonl": {
+      "bytes": 34560080,
+      "sha256": "f5fa68f6c047ee7c2ee5130172d172f1eff7313c4315bf999961c7569439223e"
+    },
+    "artifacts/corpus/minillm-corpus-v4-language-pilot-2m-v1/val.text.jsonl": {
+      "bytes": 647720,
+      "sha256": "25229b9cd18b7cb1c7c064a8334388afaa6a782db4592c532edf6ca5dbe9364d"
+    },
+    "artifacts/corpus/minillm-corpus-v4-language-pilot-2m-v1/test.text.jsonl": {
+      "bytes": 655388,
+      "sha256": "b58cb2c04ca9024a347ddc64001afe05b4db16d56bc3511f88062179253615c4"
+    },
+    "artifacts/corpus/v4-language-pilot-first-training-reviewed/train.text.jsonl": {
+      "bytes": 34560080,
+      "sha256": "f5fa68f6c047ee7c2ee5130172d172f1eff7313c4315bf999961c7569439223e"
+    },
+    "artifacts/corpus/v4-language-pilot-first-training-reviewed/val.text.jsonl": {
+      "bytes": 647720,
+      "sha256": "25229b9cd18b7cb1c7c064a8334388afaa6a782db4592c532edf6ca5dbe9364d"
+    },
+    "artifacts/corpus/v4-language-pilot-first-training-reviewed/test.text.jsonl": {
+      "bytes": 655388,
+      "sha256": "b58cb2c04ca9024a347ddc64001afe05b4db16d56bc3511f88062179253615c4"
+    },
+    "artifacts/corpus/minillm-corpus-v5-language-10m-v1-reviewed-final/v5-candidate-lineage.jsonl": {
+      "bytes": 22952524,
+      "sha256": "76e3d811148e75fde9139dfb4bdf0e1cea36f34029d3ad8b6fed94171441225e"
+    }
+  },
+  "scope": "internal-noncommercial-research",
+  "obligations": {
+    "smoltalk": "OpenCSG Community + Apache-2.0. Magpie synthetic, Qwen2.5-72B and DeepSeek-V2.5 only. Improved using Qwen. No redistribution, hosted service, commercial, military or prohibited uses. Retain all terms.",
+    "wikimedia": "Wikimedia contributors CC BY-SA 4.0. Revision attribution in index. Converted script and selected paragraphs, no images or external excerpts. Retain attribution and ShareAlike. Internal use only."
+  },
+  "excluded": {
+    "Magpie-Align/Magpie-Qwen2-Pro-200K-Chinese": "Qwen2-72B license 4(b) prohibits improving other LLMs",
+    "opencsg/Fineweb-Edu-Chinese-V2.1": "No per-page permissions for mixed web crawl",
+    "COIG-CQIA": "Source card marks license as More Information Needed",
+    "SmolTalk role-playing": "Impersonation and high-stakes advice in sample",
+    "Mxode/Chinese-QA-Agriculture_Forestry_Animal_Husbandry_Fishery": "Origin not established"
+  }
+}
